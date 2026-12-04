@@ -880,26 +880,6 @@ def run_self_update(force=False, target_dir=None):
         _self_update_lock.release()
 
 
-def _spawn_self_update(conn, msg):
-    """扩展推送的自更新任务：后台执行（不阻塞读循环），结果回给发起连接。"""
-    rid = str(msg.get("rid") or "")
-    force = bool(msg.get("force"))
-
-    async def _job():
-        try:
-            res = await asyncio.wait_for(asyncio.to_thread(run_self_update, force, None), timeout=600)
-        except Exception as e:
-            res = {"ok": False, "error": str(e)}
-        res["type"] = "reelax-self-update-result"
-        res["rid"] = rid
-        try:
-            conn.send_text(json.dumps(res, ensure_ascii=False))
-        except Exception:
-            pass
-
-    _spawn_bg(_job())
-
-
 async def _handle_conn(reader, writer):
     conn = WsConn(reader, writer)
     peer = writer.get_extra_info('peername')
@@ -959,10 +939,6 @@ async def _handle_conn(reader, writer):
             # 每日等级提升历史：monitor → bridge → ws_bridge 写 data/level_history.json（供 Python 日报读取）
             if isinstance(msg, dict) and msg.get("type") == "level-history":
                 _save_level_history(msg)
-                continue
-            # 扩展自更新：popup「检查更新」→ bridge.js 推送 → 本地下载解压覆盖 → 回 result
-            if isinstance(msg, dict) and msg.get("type") == "reelax-self-update":
-                _spawn_self_update(conn, msg)
                 continue
             if not isinstance(msg, dict) or msg.get("id") is None:
                 continue

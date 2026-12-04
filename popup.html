@@ -149,7 +149,8 @@
     <div class="row"><span class="key">当前版本</span><span id="up-local">—</span></div>
     <div class="row"><span class="key">远端版本</span><span id="up-remote">—</span></div>
     <div class="row" style="font-size:10px;color:#888;"><span class="key"></span><span id="up-note" style="word-break:break-all;"></span></div>
-    <button class="secondary" id="up-check" style="margin-top:6px;width:100%" title="经 gh-proxy 从 GitHub Release 检查新版本；发现新版自动下载并覆盖到本地脚本目录，然后自动重载扩展并刷新游戏页（需本地 Python 桥已连接）">检查更新</button>
+    <button class="secondary" id="up-check" style="margin-top:6px;width:100%" title="经 gh-proxy 从 GitHub 检查最新版本；发现新版自动下载解压，再选择扩展安装目录自动覆盖（无需本地 Python 桥）。覆盖后点「重载扩展」生效">检查更新</button>
+    <button class="secondary" id="up-reload" style="margin-top:6px;width:100%;display:none" title="重载扩展使更新生效；重载后已打开的游戏页会自动刷新">重载扩展</button>
   </div>
   <button class="primary" id="open">打开目标网站</button>
   <button class="secondary" id="options">扩展设置</button>

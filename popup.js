@@ -119,52 +119,216 @@ async function refreshAllocPlan() {
   }
 }
 
-// ---------- 脚本更新（popup 面板：检查更新 → Python 桥比对 GitHub Release 并覆盖本地目录） ----------
-// 结果协议（bridge.js 透传 Python ws_bridge.py run_self_update 的返回）：
-//   { ok, action:'up-to-date'|'updated', localVersion, remoteVersion, message,
-//     writtenCount?, written?, skipped?, targetDir?, error? }
-function renderUpdate(res) {
-  const localEl = el('up-local'), remoteEl = el('up-remote'), statusEl = el('up-status'), noteEl = el('up-note');
-  const r = res || {};
-  if (localEl) {
-    const cur = r.localVersion || (chrome.runtime.getManifest ? chrome.runtime.getManifest().version : '');
-    localEl.textContent = cur ? 'v' + cur : '—';
+// ---------- 脚本更新（无需 Python 桥：popup 全流程自足） ----------
+// 流程：点击「检查更新」→ 经 gh-proxy 代理拉远端 manifest 比对版本 → 有新版则下载
+// GitHub Release zip → 纯 JS 解压（ZIP 中央目录 + DecompressionStream('deflate-raw')）
+// → 按钮变为「选择扩展文件夹并覆盖」→ 用户选扩展安装目录（showDirectoryPicker，需
+// Chrome 且弹窗内点选，属于全新用户手势）→ 仅覆盖 zip 内存在的文件（本地独有文件、
+// data/ 等不在发布包内天然不受影响）→ 点「重载扩展」→ 新 SW 启动时读 pending 标志
+// 自动刷新游戏页。浏览器不支持目录写入时降级为下载 zip + 手动说明。
+const UP_REPO = 'Bigbo12138/reelax-script-dev';
+const UP_PROXY = 'https://gh-proxy.com/';
+
+function upVerTuple(v) {
+  const nums = String(v || '').match(/\d+/g) || [];
+  return [Number(nums[0] || 0), Number(nums[1] || 0), Number(nums[2] || 0)];
+}
+
+async function upFetchJson(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+// 纯 JS ZIP 解包：解析中央目录（尺寸以其为准，兼容数据描述符），支持 存储/deflate-raw 两种压缩
+async function upUnzip(buf) {
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  // 从尾部向前找 EOCD（0x06054b50）
+  let eocd = -1;
+  const scanStart = Math.max(0, buf.byteLength - 65558);
+  for (let i = buf.byteLength - 22; i >= scanStart; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   }
-  if (remoteEl) remoteEl.textContent = r.remoteVersion ? 'v' + r.remoteVersion : '—';
-  if (!r.ok) {
-    if (statusEl) { statusEl.textContent = '❌ 失败'; statusEl.className = 'bad'; }
-    if (noteEl) noteEl.textContent = r.error || '未知错误';
-    return;
+  if (eocd < 0) throw new Error('找不到 ZIP 尾目录（EOCD）');
+  const count = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  const dec = new TextDecoder('utf-8');
+  const entries = [];
+  for (let k = 0; k < count; k++) {
+    if (dv.getUint32(off, true) !== 0x02014b50) throw new Error('ZIP 中央目录损坏');
+    const method = dv.getUint16(off + 10, true);
+    const csize = dv.getUint32(off + 20, true);
+    const usize = dv.getUint32(off + 24, true);
+    const nameLen = dv.getUint16(off + 28, true);
+    const extraLen = dv.getUint16(off + 30, true);
+    const commentLen = dv.getUint16(off + 32, true);
+    const lhOff = dv.getUint32(off + 42, true);
+    const name = dec.decode(u8.subarray(off + 46, off + 46 + nameLen));
+    off += 46 + nameLen + extraLen + commentLen;
+    if (!usize) continue; // 目录/空文件
+    entries.push({ name, method, csize, lhOff });
   }
-  if (r.action === 'updated') {
-    if (statusEl) { statusEl.textContent = '✅ 已更新'; statusEl.className = 'ok'; }
-    if (noteEl) noteEl.textContent = (r.message || '') + ' 扩展即将自动重载，游戏页会自动刷新…';
-  } else {
-    if (statusEl) { statusEl.textContent = '✅ 已是最新'; statusEl.className = 'ok'; }
-    if (noteEl) noteEl.textContent = r.message || '';
+  // 逐条提取：数据起始 = 本地头偏移 + 30 + 本地文件名长 + 本地 extra 长
+  for (const e of entries) {
+    const nameLen = dv.getUint16(e.lhOff + 26, true);
+    const extraLen = dv.getUint16(e.lhOff + 28, true);
+    const start = e.lhOff + 30 + nameLen + extraLen;
+    const comp = u8.subarray(start, start + e.csize);
+    if (e.method === 0) {
+      e.data = comp;
+    } else if (e.method === 8) {
+      const ds = new DecompressionStream('deflate-raw');
+      e.data = new Uint8Array(await new Response(new Blob([comp]).stream().pipeThrough(ds)).arrayBuffer());
+    } else {
+      throw new Error('不支持的压缩方式: ' + e.method);
+    }
   }
+  return entries;
+}
+
+// 剥单层根目录（如 reelax-script-dev-v3.0.0/）：全部条目共享同一顶层时返回该前缀
+function upStripRoot(names) {
+  const tops = new Set(names.map((n) => n.split('/')[0]));
+  if (tops.size === 1) {
+    const only = [...tops][0];
+    if (names.every((n) => n.startsWith(only + '/'))) return only + '/';
+  }
+  return '';
+}
+
+// 覆盖写入所选目录：只写 zip 内存在的文件（绝不删除本地文件）；跳过缓存/版本库目录与路径穿越
+async function upWriteTo(root, dirHandle, entries) {
+  let written = 0;
+  for (const e of entries) {
+    const rel = root && e.name.startsWith(root) ? e.name.slice(root.length) : e.name;
+    if (!rel || rel.endsWith('/')) continue;
+    const parts = rel.split('/');
+    if (parts.some((p) => !p || p === '..' || p === '__pycache__' || p === '.git')) continue;
+    let dir = dirHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(parts[i], { create: true });
+    }
+    const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+    const w = await fh.createWritable();
+    await w.write(e.data);
+    await w.close();
+    written++;
+  }
+  return written;
 }
 
 function setupUpdatePanel() {
   const btn = el('up-check');
+  const reloadBtn = el('up-reload');
+  const statusEl = el('up-status');
+  const noteEl = el('up-note');
   if (!btn) return;
-  const localEl = el('up-local');
-  if (localEl) {
-    try { localEl.textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) { localEl.textContent = '—'; }
-  }
+  const set = (t, cls, note) => {
+    if (statusEl) { statusEl.textContent = t; statusEl.className = cls || ''; }
+    if (noteEl && note !== undefined) noteEl.textContent = note;
+  };
+  try { el('up-local').textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) { /* ignore */ }
+
+  // 状态机：'idle' →（检查/下载/解压）→ 'ready'（待选目录）→ 'written'（待重载）
+  let pendingEntries = null;
+
   btn.addEventListener('click', async () => {
+    if (pendingEntries) {
+      // 第二段：用户手势内直接弹目录选择器 → 覆盖写入
+      let dirHandle;
+      try {
+        dirHandle = await window.showDirectoryPicker({ mode: 'readwrite', id: 'reelax-ext-dir' });
+      } catch (e) {
+        set('❌ 未选择文件夹', 'bad', '更新已取消（需要选择扩展安装目录才能覆盖）');
+        return;
+      }
+      try { await dirHandle.getFileHandle('manifest.json'); } catch (e) {
+        set('❌ 目录不对', 'bad', '所选文件夹不含 manifest.json——请选择以「加载已解压的扩展程序」方式安装时选择的那个文件夹');
+        return;
+      }
+      set('… 覆盖写入中', '');
+      try {
+        const root = upStripRoot(pendingEntries.map((e) => e.name));
+        const n = await upWriteTo(root, dirHandle, pendingEntries);
+        pendingEntries = null;
+        btn.textContent = '检查更新';
+        set('✅ 已覆盖 ' + n + ' 个文件', 'ok', '点击下方「重载扩展」生效（会自动刷新游戏页）');
+        if (reloadBtn) reloadBtn.style.display = '';
+      } catch (e) {
+        set('❌ 写入失败', 'bad', String(e && e.message || e) + '（目录内文件可能被占用，关闭相关程序后重试）');
+      }
+      return;
+    }
+    // 第一段：检查 + 下载 + 解压
     btn.disabled = true;
-    const statusEl = el('up-status');
-    if (statusEl) { statusEl.textContent = '… 检查中'; statusEl.className = ''; }
     try {
-      const res = await browser.runtime.sendMessage({ type: 'reelax-self-update' });
-      renderUpdate(res || { ok: false, error: '后台无响应' });
-    } catch (e) {
-      renderUpdate({ ok: false, error: String(e && e.message || e) });
+      const localVer = chrome.runtime.getManifest().version;
+      set('… 检查中', '');
+      let remoteVer = '';
+      try {
+        const m = await upFetchJson(UP_PROXY + 'https://raw.githubusercontent.com/' + UP_REPO + '/main/manifest.json');
+        remoteVer = String(m.version || '');
+      } catch (e) {
+        set('❌ 检查失败', 'bad', '拉取远端版本失败: ' + (e && e.message || e));
+        return;
+      }
+      const remoteEl = el('up-remote');
+      if (remoteEl) remoteEl.textContent = remoteVer ? 'v' + remoteVer : '—';
+      if (upVerTuple(remoteVer) <= upVerTuple(localVer)) {
+        set('✅ 已是最新', 'ok', '当前 v' + localVer + ' 已是最新版本');
+        return;
+      }
+      set('… 发现 v' + remoteVer + '，下载中', '');
+      const zipUrl = UP_PROXY + 'https://github.com/' + UP_REPO + '/releases/download/v' + remoteVer + '/reelax-script-dev-v' + remoteVer + '.zip';
+      let buf;
+      try {
+        const res = await fetch(zipUrl, { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        buf = await res.arrayBuffer();
+        if (buf.byteLength < 1000) throw new Error('zip 过小，疑似下载失败');
+      } catch (e) {
+        set('❌ 下载失败', 'bad', 'v' + remoteVer + ': ' + (e && e.message || e));
+        return;
+      }
+      set('… 解压中', '');
+      let entries;
+      try {
+        entries = await upUnzip(buf);
+        const root = upStripRoot(entries.map((e) => e.name));
+        const hasManifest = entries.some((e) => (root && e.name.startsWith(root) ? e.name.slice(root.length) : e.name) === 'manifest.json');
+        if (!hasManifest) throw new Error('包内缺 manifest.json，放弃安装');
+      } catch (e) {
+        set('❌ 解压失败', 'bad', String(e && e.message || e));
+        return;
+      }
+      // 浏览器不支持目录写入 → 降级：下载 zip + 手动说明
+      if (!window.showDirectoryPicker) {
+        try {
+          const blobUrl = URL.createObjectURL(new Blob([buf], { type: 'application/zip' }));
+          await browser.downloads.download({ url: blobUrl, filename: 'reelax-script-dev-v' + remoteVer + '.zip', saveAs: true });
+          setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch (e2) { /* ignore */ } }, 60000);
+          set('⬇ 已下载 zip', 'ok', '此浏览器不支持自动覆盖；请手动解压覆盖扩展目录后，到扩展管理页重载');
+        } catch (e) {
+          set('❌ 无法自动更新', 'bad', '浏览器不支持目录写入且下载失败: ' + (e && e.message || e));
+        }
+        return;
+      }
+      pendingEntries = entries;
+      btn.textContent = '选择扩展文件夹并覆盖';
+      set('… 就绪（v' + remoteVer + '）', '', '点击上方按钮选择扩展安装目录，将自动覆盖 ' + entries.length + ' 个文件');
     } finally {
       btn.disabled = false;
     }
   });
+
+  if (reloadBtn) {
+    reloadBtn.addEventListener('click', async () => {
+      // 写 pending 标志（新 SW 启动时据此自动刷新游戏页），再重载扩展
+      try { await browser.storage.local.set({ 'reelax-pending-update-reload': { at: Date.now() } }); } catch (e) { /* ignore */ }
+      try { chrome.runtime.reload(); } catch (e) { /* ignore */ }
+    });
+  }
 }
 
 function setupAllocControls() {

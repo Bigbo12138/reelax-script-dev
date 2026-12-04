@@ -291,8 +291,6 @@ function bridgeConnect() {
     if (!msg) return;
     // 心跳 pong 响应
     if (msg.type === 'pong') { handlePong(); return; }
-    // 自更新结果（Python 处理 reelax-self-update 推送后的回包）
-    if (msg.type === 'reelax-self-update-result') { bridgeSelfUpdateResolve(msg); return; }
     // 业务请求
     if (msg.id == null) return;
     bridgeHandleRequest(msg);
@@ -338,49 +336,8 @@ async function checkLogin() {
   }
 }
 
-// ---------- 扩展自更新（popup「检查更新」触发；下载/解压/覆盖由 Python 桥执行） ----------
-// 流程：popup → sendMessage(reelax-self-update) → 经 WS 推 {type:'reelax-self-update'} →
-// Python(ws_bridge.py) 比对版本、经 gh-proxy 下载 GitHub Release zip 覆盖扩展目录 →
-// 回 {type:'reelax-self-update-result'} → 若有更新：写 pending 标志 → 1.5s 后重载扩展；
-// 重载后的 SW 启动时读标志自动刷新游戏页（重载会孤儿化旧 content script，必须刷新）。
-const SELF_UPDATE_TIMEOUT_MS = 600000;
-let selfUpdateSeq = 0;
-const selfUpdateWaiters = new Map();
-
-function bridgeSelfUpdateResolve(msg) {
-  const w = selfUpdateWaiters.get(msg.rid);
-  if (!w) return;
-  selfUpdateWaiters.delete(msg.rid);
-  clearTimeout(w.timer);
-  w.resolve(msg);
-}
-
-function bridgeSelfUpdate() {
-  return new Promise((resolve) => {
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      resolve({ ok: false, error: '桥未连接（需先启动本地 Python 桥）' });
-      return;
-    }
-    const rid = 'upd-' + Date.now() + '-' + (++selfUpdateSeq);
-    const w = { resolve, timer: null };
-    w.timer = setTimeout(() => {
-      selfUpdateWaiters.delete(rid);
-      resolve({ ok: false, error: '更新超时（Python 桥未回包）' });
-    }, SELF_UPDATE_TIMEOUT_MS);
-    selfUpdateWaiters.set(rid, w);
-    bridgeSend({ type: 'reelax-self-update', rid });
-  });
-}
-
-// 更新落地后：写 pending 标志 → 延迟重载扩展（给 popup 一点渲染结果的时间）
-function bridgeApplyUpdateReload(version) {
-  try {
-    chrome.storage.local.set({ 'reelax-pending-update-reload': { version: version || '', at: Date.now() } });
-  } catch (e) { /* ignore */ }
-  setTimeout(() => { try { chrome.runtime.reload(); } catch (e) { /* ignore */ } }, 1500);
-}
-
-// SW 启动：上一次会话若刚完成自更新，刷新所有游戏页（重载孤儿化了旧 content script）
+// SW 启动：上一次会话若刚完成自更新（popup 覆盖文件后写的标志），刷新所有游戏页
+// （重载孤儿化了旧 content script，必须刷新才恢复）。与 Python 桥无关。
 async function bridgeRefreshTabsAfterUpdate() {
   let flag = null;
   try { flag = (await browser.storage.local.get('reelax-pending-update-reload'))['reelax-pending-update-reload']; } catch (e) { /* ignore */ }
@@ -435,18 +392,6 @@ browser.storage.onChanged.addListener((_changes, area) => {
 
 // 后台脚本加载即开始连接
 bridgeStart();
-
-// popup「检查更新」入口：经 WS 推给 Python 桥执行（版本比对/下载/覆盖），结果回 popup；
-// 有更新落地则写 pending 标志并延迟重载扩展（重载后由 bridgeRefreshTabsAfterUpdate 刷游戏页）
-browser.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (!msg || msg.type !== 'reelax-self-update') return;
-  (async () => {
-    const res = await bridgeSelfUpdate();
-    if (res && res.ok && res.action === 'updated') bridgeApplyUpdateReload(res.remoteVersion);
-    sendResponse(res);
-  })();
-  return true; // 异步 sendResponse
-});
 
 // ---- 市场实时事件转发（交易大屏数据源）----
 // 游戏页面 market_events.js 订阅 SSE → injector.js → 本后台。

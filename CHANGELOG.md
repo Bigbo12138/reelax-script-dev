@@ -4,6 +4,21 @@
 
 > 版本递增规则：破坏性修改 → MAJOR+1（高位清零）；向下兼容新功能 → MINOR+1；向下兼容 Bug 修复 → PATCH+1；升高位后低位清零。
 
+## [v4.0.0] - 2026-12-04
+
+### 破坏性变更：一键更新改为「popup 全流程自足」，不再依赖本地 Python 桥 / 不再自动重载
+- 上一版（v3.1.0）的「经 Python 桥下载并自动覆盖 + 自动重载」链路**整体移除**：
+  - `bridge.js`：删除 `bridgeSelfUpdate()` / `bridgeSelfUpdateResolve()` / `bridgeApplyUpdateReload()` / `selfUpdateWaiters` 及 `reelax-self-update` 消息入口；仅保留 SW 启动时读取 `reelax-pending-update-reload` 标志刷新游戏页（与桥无关）。
+  - `devtools/ws_bridge.py`：删除 `_spawn_self_update()` 及连接循环对 `{type:'reelax-self-update'}` 的分支；`run_self_update` 仅保留为 CLI 诊断路径 `POST /__self-update`。
+- **新流程**（`popup.js`）：
+  1. 点「检查更新」→ 经 `gh-proxy` 拉远端 `main` 的 `manifest.json` 比对版本（`upVerTuple`）；
+  2. 有新版本则下载对应 GitHub Release zip；
+  3. **纯 JS 解压**：`upUnzip()` 手写 ZIP 解析（EOCD + 中央目录，兼容数据描述符），支持 `存储` / `deflate-raw`（`DecompressionStream('deflate-raw')`），并校验包内含 `manifest.json`；
+  4. 按钮变为 **「选择扩展文件夹并覆盖」** → `showDirectoryPicker({ mode:'readwrite' })` 选扩展安装目录（校验含 `manifest.json`），`upWriteTo()` **只覆盖 zip 内存在的文件**（跳过 `..` / `__pycache__` / `.git`），绝不删除本地独有文件；
+  5. 覆盖完成显示「已覆盖 N 个文件」，点下方 **「重载扩展」** → 写 pending 标志后 `chrome.runtime.reload()`，新 SW 启动自动刷新游戏页。
+- 不支持目录写入的浏览器（如 Firefox）自动降级为 `browser.downloads.download()` 保存 zip + 手动覆盖说明。
+- `popup.html`：更新按钮 `title` 改写为新流程；新增「重载扩展」按钮（默认隐藏，覆盖完成后显示）。
+
 ## [v3.1.0] - 2026-12-04
 
 ### 新功能：扩展内一键「检查更新」（一键升级到最新 Release）
