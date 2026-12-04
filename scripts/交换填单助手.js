@@ -994,8 +994,9 @@
       if (isOnBarterListing()) return true;
       try { sessionStorage.setItem('rh_pending', pending); } catch (e) {}
       toast('↪ 正在切换到「以物易物」发布交换页面…', 2500);
-      log('↪ 未在发布交换页，跳转到 https://reelax.cn/market?market=barter&panel=listing');
-      location.href = 'https://reelax.cn/market?market=barter&panel=listing';
+      const dest = location.origin + '/market?market=barter&panel=listing';
+      log('↪ 未在发布交换页，跳转到 ' + dest);
+      location.href = dest;
       return false;
     };
     // 「生成预览」：不在发布交换页则先跳转，落地后自动重放预览

@@ -4,6 +4,34 @@
 
 > 版本递增规则：破坏性修改 → MAJOR+1（高位清零）；向下兼容新功能 → MINOR+1；向下兼容 Bug 修复 → PATCH+1；升高位后低位清零。
 
+## [v3.0.0] - 2026-12-04
+
+### 破坏性变更：游戏网址可自定义（不再写死 reelax.cn）
+- `manifest.json`：`host_permissions` 与 `content_scripts.matches` 放宽为 `*://*/*`；`web_accessible_resources.matches` 同步放宽。**升级后 Chrome 会提示「读取和更改您在所有网站上的数据」**，属预期。
+- 目标网址存 `storage.local.targetUrl`（默认 `https://reelax.cn/`），可在**工具栏弹窗标题下方的输入框**或设置页修改，保存即生效。
+- `background.js`：新增 origin 同步缓存 `targetOrigin()` / `targetUrlPattern()` / `isTargetUrl()`；`onTargetUrlChanged()` 在网址变化时更新缓存、**重注册 sync-hook** 并自动刷新已打开的目标标签页；SW 启动时从 storage 恢复。
+- `injector.js`：开头按 `targetUrl` 自过滤（origin 不一致直接退出，零开销、不触碰无关网站），并在后台注入前加 `enabled` 开关校验。
+- `scripts/sync-hook.js`：改为由后台 `chrome.scripting.registerContentScripts({ world:'MAIN', runAt:'document_start', persistAcrossSessions:true })` **动态注册**（`reelax-sync-hook`），不再写死在 manifest（主世界脚本读不到 storage，无法自过滤）。
+- 全链路改用目标 origin：`api.js`（`pageSignedFetch` 的 tab 过滤 + 改用 `GET /api/me`）、`bridge.js`（`/api/me` 探活）、`monitor.js`（`reloadTabs` / `notifyReelaxSwitchBiome` / `notifyPityMapHold` / `tabs.query` / 市场链接 / `/api/me` 探活）、`domclick.js`、`聚合.js`、`一键市场.js`、`保底显示.js`、`自动出售库存.js`、`自动加点.js`、`以物易物价格.js`、`交换填单助手.js`。
+- `popup.html` / `popup.js`：标题下的网址改为可编辑输入框（回车或失焦保存，裸域名自动补 `https://`，非法输入回填原值）。
+
+### 修复：新服 `/api/player/stats` 已下线导致加点/洗点全部失效
+- `api.js` `playerStats()` 改读 `GET /api/me`（新服已无 GET `/api/player/stats`，仅保留 POST `allocate|reset`）。`/api/me` 的 `player.stats` 结构一致且带 `unspentStatPoints` 与 `reincarnation`，消费方零适配。
+
+### 修复：新服不再发放 proof，签名请求全部失败
+- `injector.js` / `聚合.js` / `保底显示.js`：**有 proof 才签名，无 proof 照常发送**（对齐游戏前端 bundle 的 `kL`）；此前 `no-proof` 直接抛错，导致所有签名请求（含保底显示）永不发出。
+- 三处均新增 `captureProof()`：从**任意** `/api` 响应头捕获 `x-arcane-request-proof` 回填缓存；403 时清空并按无签名重试一次。
+
+### 修复：MV3 下 DOM 点击兜底完全不可用
+- `domclick.js` 重写执行链路：`browser.tabs.executeScript({ code })`（MV3 无此 API，polyfill 走隔离世界 `new Function` 受扩展 CSP 限制不可靠）→ `chrome.scripting.executeScript({ func, args, world:'MAIN' })` 注入**自包含静态函数** `__reelaxDomClickExec`。
+- 新增结构化匹配 `matchStruct: { attrs, pattern, notDisabled }`（补满次数规则已迁移，**不再依赖 eval**）；旧 `match` / `beforeClick` 字符串仍兼容（主世界 eval，页面 CSP 禁止时返回 `match-eval-blocked`）。
+- 依次尝试所有匹配标签页，取第一个非 `no-element` 的结果，失败原因更明确。
+
+### 其它
+- `bridge.js`：新增诊断虚拟路径 `POST /__reload`（远程重载扩展自身）与 `/__domclick` 说明；响应体透传 `error`（`no-tab` / `no-handler` / `no-proof` 等），消除诊断盲区。
+- `monitor.js`：`webRequest` 回调内按目标网址过滤（manifest 全站化后其它站点的 `/api` 响应也会进来）；自定义统计接口 404 时**自动停用**开窗调度（官方已下线该功能）。
+- `chrome-polyfill.js`：`tabs.executeScript({ code, world:'MAIN' })` 现会透传 `world` 到 `chrome.scripting.executeScript`（此前恒为 `ISOLATED`）。
+
 ## [v2.7.1] - 2026-11-15
 
 ### 修复：洗点加点严重超额 / 点数全灌单一属性（面板模型乘数缺失 + 零态百分比失真）

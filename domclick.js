@@ -8,8 +8,9 @@
 //
 // 架构：
 //   · 本文件是扩展后台脚本（manifest background.scripts 的一员），**不是页面注入脚本**。
-//   · 它不直接访问页面 DOM（background 无 DOM），而是用 browser.tabs.executeScript 把一段
-//     点击代码注入到 reelax 游戏页面主世界执行。
+//   · 它不直接访问页面 DOM（background 无 DOM），而是用 chrome.scripting.executeScript 把一个
+//     静态点击函数注入到游戏页面主世界执行（MV3 已无 tabs.executeScript；隔离世界禁 eval，
+//     故注入自包含函数、规则以结构化参数传入，仅字符串 match/beforeClick 兼容时才在页面 eval）。
 //   · api.js 在所有写操作（POST/PUT/DELETE）返回 INTERNAL_ERROR 时调用 DomFallback.onApiError()。
 //
 // 用法（供 api.js 调用）：
@@ -48,9 +49,11 @@
     // 补满次数 / 补杆（钓鱼顶部栏按钮）
     // 该按钮点击即触发前端 refill（聚合.js 也是这么做的，无需二次确认）。
     // aria-label / title 形如 "444 / 456 杆，补满至 456 杆"。
+    // matchStruct：结构化匹配描述（不依赖 eval）：attrs 的属性值拼接后须匹配 pattern 正则；
+    //   notDisabled=true 时元素 disabled 则不点。
     'POST /api/fishing/refill': {
       selector: 'button.topbar-fishing-status',
-      match: 'function(el){ return !!el && !el.disabled && /补满至|补满次数/.test((el.title||"")+" "+(el.getAttribute("aria-label")||"")); }',
+      matchStruct: { attrs: ['title', 'aria-label'], pattern: '补满至|补满次数', notDisabled: true },
     },
   };
 
@@ -66,108 +69,150 @@
     clickCount: 0,
   };
 
-  // ---- 内部：把一条规则转成在页面主世界执行的点击代码 ----
-  // 返回一个字符串形式的 async 函数体，注入页面后执行；返回结果对象。
-  // rule 扩展字段（通用点击也复用此逻辑）：
-  //   all=true → querySelectorAll 匹配并点击所有元素（默认只点第一个）；
-  //   text=<子串> → 仅在匹配元素中筛选其可见文本包含该子串的（不区分大小写）；
-  //   其余字段与 RULES 条目一致（match / beforeClick / extraConfirm / maxClicks）。
-  function buildClickCode(rule) {
-    const selector = rule.selector;
-    const matchFn = rule.match || null;
-    const beforeClick = rule.beforeClick || null;
-    const extraConfirm = rule.extraConfirm === true;
-    const maxClicks = rule.maxClicks || 1;
-    const all = rule.all === true;
-    const text = rule.text || null;
+  // ---- 注入页面执行的静态点击函数（自包含，不得引用外部变量） ----
+  // 通过 chrome.scripting.executeScript({ func, args }) 序列化到页面主世界执行。
+  // 规则全部经 args 传入：
+  //   selector / text / all / extraConfirm / maxClicks : 与旧 buildClickCode 语义一致
+  //   matchStruct : { attrs:[属性名...], pattern:'正则源', notDisabled:bool } —— 结构化匹配，不依赖 eval
+  //   match       : 旧版字符串函数（兼容保留；在页面主世界 new Function 求值，页面 CSP 禁止时返回
+  //                 reason='match-eval-blocked'）
+  //   beforeClick : 旧版字符串片段（兼容保留；单元素模式在 match 校验前执行，同旧顺序）
+  // 返回 out = { found, clicked, matched, reason, clicks, total?, confirmed?, clickError?, beforeError? }
+  function __reelaxDomClickExec(rule) {
+    const out = { found: false, clicked: false, matched: false, reason: '', clicks: 0 };
+    try {
+      const selector = String((rule && rule.selector) || '');
+      if (!selector) { out.reason = 'no-selector'; return out; }
+      const maxClicks = (rule.maxClicks >>> 0) || 1;
+      const all = rule.all === true;
+      const text = (rule.text != null) ? String(rule.text).trim().toLowerCase() : null;
 
-    // 拼接页面内执行的代码
-    let code = '(async()=>{';
-    code += 'const out={found:false,clicked:false,matched:false,reason:""};';
-    code += 'try{';
-    if (all) {
-      // 多元素模式：匹配所有元素，逐个筛选后点击
-      code += 'const els=document.querySelectorAll(' + JSON.stringify(selector) + ');';
-      code += 'if(!els||!els.length){out.reason="no-element";return out;}';
-      code += 'out.found=true;';
-      code += 'out.total=els.length;';
-      code += 'let anyMatch=false,anyDisabled=false,clickedCount=0;';
-      code += 'for(let idx=0;idx<els.length;idx++){';
-      code += 'const el=els[idx];';
-      // 文本筛选
-      if (text) {
-        code += 'let t=(el.textContent||"").trim().toLowerCase();';
-        code += 'if(t.indexOf(' + JSON.stringify(String(text).toLowerCase()) + ')===-1){continue;}';
+      // 构造 matchFn：优先结构化 matchStruct，其次兼容字符串函数
+      let matchFn = null;
+      if (rule.matchStruct && rule.matchStruct.pattern != null) {
+        const re = new RegExp(rule.matchStruct.pattern);
+        const attrs = Array.isArray(rule.matchStruct.attrs) ? rule.matchStruct.attrs : [];
+        const notDisabled = rule.matchStruct.notDisabled !== false;
+        matchFn = function (el) {
+          if (notDisabled && el.disabled) return false;
+          let s = '';
+          for (let i = 0; i < attrs.length; i++) {
+            try { s += ' ' + (el.getAttribute(attrs[i]) || ''); } catch (e) { /* ignore */ }
+          }
+          return re.test(s);
+        };
+      } else if (typeof rule.match === 'string' && rule.match) {
+        try { matchFn = (new Function('return (' + rule.match + ')'))(); }
+        catch (e) { out.reason = 'match-eval-blocked'; return out; }
       }
-      // 额外匹配校验
-      if (matchFn) {
-        code += 'let matched=false;try{matched=' + matchFn + '(el);}catch(e){matched=false;}';
-        code += 'if(!matched){continue;}';
-      }
-      code += 'anyMatch=true;';
-      code += 'if(el.disabled){anyDisabled=true;continue;}';
-      code += 'try{if(typeof el.scrollIntoView==="function")el.scrollIntoView({block:"center"});}catch(e){}';
-      code += 'let c=0;for(let i=0;i<' + maxClicks + ';i++){try{el.click();c++;}catch(e){break;}}';
-      code += 'clickedCount+=c;';
-      code += '}';
-      code += 'out.matched=anyMatch;';
-      code += 'out.clicked=clickedCount>0;out.clicks=clickedCount;';
-      code += 'if(!anyMatch){out.reason="not-match";return out;}';
-      code += 'if(clickedCount===0){out.reason=anyDisabled?"disabled":"no-click";return out;}';
-    } else {
-      // 单元素模式（原逻辑 + 可选文本筛选）
-      code += 'const el=document.querySelector(' + JSON.stringify(selector) + ');';
-      code += 'if(!el){out.reason="no-element";return out;}';
-      code += 'out.found=true;';
-      if (text) {
-        code += 'if(((el.textContent||"").trim().toLowerCase().indexOf(' + JSON.stringify(String(text).toLowerCase()) + '))===-1){out.reason="not-match";return out;}';
-      }
-      // 可选前置脚本（如滚动到元素、打开弹窗）
-      if (beforeClick) {
-        code += 'try{' + beforeClick + '}catch(e){out.beforeError=String(e);}';
-      }
-      // 额外匹配校验
-      if (matchFn) {
-        code += 'let matched=false;try{matched=' + matchFn + '(el);}catch(e){matched=false;}';
-        code += 'out.matched=!!matched;';
-        code += 'if(!matched){out.reason="not-match";return out;}';
-      } else {
-        code += 'out.matched=true;';
-      }
-      code += 'if(el.disabled){out.reason="disabled";return out;}';
-      // 可选滚动到元素，确保可见
-      code += 'try{if(typeof el.scrollIntoView==="function")el.scrollIntoView({block:"center"});}catch(e){}';
-      // 点击（默认一次，支持多次）
-      code += 'let clicks=0;';
-      code += 'for(let i=0;i<' + maxClicks + ';i++){';
-      code += 'try{el.click();clicks++;}catch(e){out.clickError=String(e);break;}';
-      code += '}';
-      code += 'out.clicked=clicks>0;out.clicks=clicks;';
-      // 若有二次确认弹窗，尝试点「确认」
-      if (extraConfirm) {
-        code += 'await new Promise(r=>setTimeout(r,300));';
-        code += 'let cf=document.querySelector("button.primary-button")||document.querySelector("button[class*=confirm]");';
-        code += 'if(cf&&!cf.disabled){try{cf.click();out.confirmed=true;}catch(e){}}';
-      }
-    }
-    code += '}catch(e){out.reason="error:"+String(e);}';
-    code += 'return out;';
-    code += '})()';
+      const beforeClick = (typeof rule.beforeClick === 'string' && rule.beforeClick) ? rule.beforeClick : null;
 
-    return code;
+      const tryClick = function (el) {
+        let clicks = 0;
+        for (let i = 0; i < maxClicks; i++) {
+          try { el.click(); clicks++; } catch (e) { out.clickError = String(e); break; }
+        }
+        return clicks;
+      };
+      const scrollIntoCenter = function (el) {
+        try { if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center' }); } catch (e) { /* ignore */ }
+      };
+      const runBeforeClick = function (el) {
+        if (!beforeClick) return;
+        try { (new Function('el', beforeClick))(el); } catch (e) { out.beforeError = String(e); }
+      };
+      const maybeConfirm = function () {
+        return new Promise(function (resolve) {
+          setTimeout(function () {
+            const cf = document.querySelector('button.primary-button') || document.querySelector('button[class*=confirm]');
+            if (cf && !cf.disabled) { try { cf.click(); out.confirmed = true; } catch (e) { /* ignore */ } }
+            resolve();
+          }, 300);
+        });
+      };
+
+      const run = async function () {
+        if (all) {
+          // 多元素模式：匹配所有元素，逐个筛选后点击（旧语义：无 beforeClick / extraConfirm）
+          const els = Array.prototype.slice.call(document.querySelectorAll(selector));
+          if (!els.length) { out.reason = 'no-element'; return out; }
+          out.found = true; out.total = els.length;
+          let anyMatch = false, anyDisabled = false, clickedCount = 0;
+          for (let idx = 0; idx < els.length; idx++) {
+            const el = els[idx];
+            if (text && ((el.textContent || '').trim().toLowerCase().indexOf(text) === -1)) continue;
+            if (matchFn) { let m = false; try { m = !!matchFn(el); } catch (e) { m = false; } if (!m) continue; }
+            anyMatch = true;
+            if (el.disabled) { anyDisabled = true; continue; }
+            scrollIntoCenter(el);
+            clickedCount += tryClick(el);
+          }
+          out.matched = anyMatch;
+          out.clicked = clickedCount > 0; out.clicks = clickedCount;
+          if (!anyMatch) { out.reason = 'not-match'; return out; }
+          if (clickedCount === 0) { out.reason = anyDisabled ? 'disabled' : 'no-click'; return out; }
+        } else {
+          // 单元素模式（旧语义顺序：found → text → beforeClick → match → disabled → scroll → click → confirm）
+          const el = document.querySelector(selector);
+          if (!el) { out.reason = 'no-element'; return out; }
+          out.found = true;
+          if (text && ((el.textContent || '').trim().toLowerCase().indexOf(text) === -1)) { out.reason = 'not-match'; return out; }
+          runBeforeClick(el);
+          if (matchFn) {
+            let m = false; try { m = !!matchFn(el); } catch (e) { m = false; }
+            out.matched = !!m;
+            if (!m) { out.reason = 'not-match'; return out; }
+          } else {
+            out.matched = true;
+          }
+          if (el.disabled) { out.reason = 'disabled'; return out; }
+          scrollIntoCenter(el);
+          out.clicks = tryClick(el);
+          out.clicked = out.clicks > 0;
+          if (rule.extraConfirm === true) await maybeConfirm();
+        }
+        return out;
+      };
+      return run();
+    } catch (e) { out.reason = 'error:' + String(e); return out; }
   }
 
   // ---- 内部：在游戏页面执行点击 ----
+  // MV3：browser.tabs.executeScript 已不存在（旧版 polyfill 桥用 new Function 执行字符串代码，
+  // 在隔离世界受扩展 CSP 限制不可靠）。改为 chrome.scripting.executeScript 注入静态函数，
+  // 规则以可序列化参数传入；依次尝试每个匹配 tab，取第一个非 no-element 的结果。
   async function clickInPage(rule, ruleKey) {
     try {
-      const tabs = await browser.tabs.query({ url: '*://reelax.cn/*' });
+      const tabs = await browser.tabs.query({ url: targetUrlPattern() });
       if (!tabs || !tabs.length) {
         return { ok: false, reason: 'no-tab' };
       }
-      const code = buildClickCode(rule);
-      const res = await browser.tabs.executeScript(tabs[0].id, { code });
-      const out = (res && res[0]) || {};
-      return { ok: true, out: out, reason: out.reason || '' };
+      const payload = {
+        selector: rule.selector,
+        matchStruct: rule.matchStruct || null,
+        match: (typeof rule.match === 'string') ? rule.match : null,
+        beforeClick: (typeof rule.beforeClick === 'string') ? rule.beforeClick : null,
+        extraConfirm: rule.extraConfirm === true,
+        maxClicks: rule.maxClicks || 1,
+        all: rule.all === true,
+        text: rule.text || null,
+      };
+      for (const t of tabs) {
+        try {
+          const res = await chrome.scripting.executeScript({
+            target: { tabId: t.id },
+            world: 'MAIN', // 与原设计一致：页面主世界执行（兼容字符串 match/beforeClick 的 eval）
+            func: __reelaxDomClickExec,
+            args: [payload],
+          });
+          const out = (res && res[0] && res[0].result) || {};
+          if (out && out.reason === 'no-element') continue; // 该 tab 无此元素，尝试下一个
+          return { ok: true, out: out, reason: out.reason || '' };
+        } catch (e) {
+          // 该 tab 不可注入（未加载完/受限页/即将跳转），尝试下一个
+        }
+      }
+      return { ok: false, reason: 'no-handler' };
     } catch (e) {
       return { ok: false, reason: String(e) };
     }
@@ -224,7 +269,9 @@
   //   DomFallback.click('button.topbar-fishing-status')                 // 按 selector 点第一个匹配项
   //   DomFallback.click({ selector: 'a[href="/events?event=world-boss"]', text: '前往围猎', all: true })
   //   DomFallback.click({ selector: '.foo button', all: true, extraConfirm: true })
-  // opts 可为字符串（当作 selector）或对象 { selector, text?, all?, match?, beforeClick?, extraConfirm?, maxClicks? }
+  // opts 可为字符串（当作 selector）或对象 { selector, text?, all?, matchStruct?, match?, beforeClick?, extraConfirm?, maxClicks? }
+  //   matchStruct：结构化匹配 { attrs:[...], pattern:'正则源', notDisabled? }（推荐，不依赖 eval）
+  //   match/beforeClick：旧版字符串代码（兼容保留，在页面主世界 eval，页面 CSP 禁止时会失败）
   // 返回 { ok, reason?, out? }；out.clicked=true 表示至少点到一个元素。
   async function click(opts) {
     if (!ENABLED) return { ok: false, reason: 'disabled' };

@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const BASE = 'https://reelax.cn';
+  const BASE = location.origin; // 目标网址页面内运行，origin 即游戏站点
   const STATS = '/stats';
   const FISHING = '/fishing';
 

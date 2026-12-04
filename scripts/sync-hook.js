@@ -1,8 +1,11 @@
-// sync-hook.js —— 注入到 reelax.cn 页面【主世界】的响应捕获脚本
+// sync-hook.js —— 注入到目标网址页面【主世界】的响应捕获脚本
+//
+// 由后台按「目标网址」动态注册（background.js applySyncHookRegistration：
+// world:MAIN + document_start + persistAcrossSessions），网址变化时自动重注册。
 //
 // 背景：Firefox 版用 webRequest.filterResponseData 读取 fishing/sync | state 响应体，
 // 但在 Chrome MV3 下该 API 不可用，导致弹窗「游戏状态」全部没数据。
-// 本脚本在主世界包装 window.fetch 与 XMLHttpRequest，捕获 reelax.cn 的
+// 本脚本在主世界包装 window.fetch 与 XMLHttpRequest，捕获游戏站点的
 //   /api/fishing/sync 和 /api/fishing/state 响应。
 // 捕获到的响应体通过两条通道交给扩展：
 //   a) sessionStorage['reelax_sync_capture']（主推，Chrome content script 的隔离世界

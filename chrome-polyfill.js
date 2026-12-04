@@ -153,7 +153,9 @@
         var fn = new Function('return (' + src + ');');
         return await fn();
       };
-      var injection = { target: target, func: asyncFunc, args: [code], world: 'ISOLATED' };
+      // world 可传 'MAIN'（页面主世界，与油猴 @grant none 一致，可访问页面全局变量）；
+      // 默认 ISOLATED。等价于 Firefox 的 browser.tabs.executeScript(tabId, { code, ... })。
+      var injection = { target: target, func: asyncFunc, args: [code], world: (details.world || 'ISOLATED') };
       // executeScript 无 runAt 的直接等价；document_start 无法保证，忽略即可（文档完全加载后注入不会有影响）
       return new Promise(function (resolve, reject) {
         CHROME.scripting.executeScript(injection, function (res) {

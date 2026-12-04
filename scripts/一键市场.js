@@ -1023,7 +1023,7 @@ let bargainState = null;  // 捡漏扫描结果 { sorted:[{fishId,name,mapTag,bi
       const idStr = escapeHtml(String(it.id));
       const k = escapeHtml(it.name);
       const pureRaw = it.pure || it.name || String(it.fishId || '');
-      const linkUrl = it.url || ('https://reelax.cn/market?fishSearch=' + encodeURIComponent(pureRaw));
+      const linkUrl = it.url || (location.origin + '/market?fishSearch=' + encodeURIComponent(pureRaw));
       const ign = isIgnored(it, 'sell');
       const rowStyle = ign ? 'opacity:.55;' : '';
       const ignTag = ign ? '<span style="color:#ff9800;margin-left:6px;">(已忽略)</span>' : '';
@@ -1381,7 +1381,7 @@ let bargainState = null;  // 捡漏扫描结果 { sorted:[{fishId,name,mapTag,bi
           _nonMax.push({
             id: (o.id || o.orderId), name, myBid, highest, gapRatio, fishId: fid,
             pure: pureRaw, quantity: qty,
-            url: 'https://reelax.cn/market?fishSearch=' + encodeURIComponent(pureRaw),
+            url: location.origin + '/market?fishSearch=' + encodeURIComponent(pureRaw),
           });
           if (gapRatio <= gapThreshold(myBid)) _maxChecked.add(String(o.id || o.orderId));
         }
@@ -5173,7 +5173,7 @@ let bargainState = null;  // 捡漏扫描结果 { sorted:[{fishId,name,mapTag,bi
       const ordered = sortBargainRows(visible, sortKey, sortDir);
       const html = ordered.map((it, idx) => {
         const pure = stripBracket(it.name);
-        const url = 'https://reelax.cn/market?fishSearch=' + encodeURIComponent(pure) +
+        const url = location.origin + '/market?fishSearch=' + encodeURIComponent(pure) +
           '&fishBiome=' + encodeURIComponent(it.biomeId);
         const star = mset && mset.has(it.fishId) ? '*' : '';
         const linkColor = star ? '#4aa3ff' : '#d4a520';
@@ -5477,7 +5477,7 @@ saveBargainCache(rarity, sorted, myBuy ? Array.from(myBuy) : null);
       const ordered = sortBargainRows(visible, sortKey, sortDir);
       listBox.innerHTML = ordered.map((it, idx) => {
         const pure = stripBracket(it.name);
-        const url = 'https://reelax.cn/market?fishSearch=' + encodeURIComponent(pure) +
+        const url = location.origin + '/market?fishSearch=' + encodeURIComponent(pure) +
           '&fishBiome=' + encodeURIComponent(it.biomeId || '');
         const star = mset && mset.has(it.fishId) ? '*' : '';
         const linkColor = star ? '#4aa3ff' : '#d4a520';

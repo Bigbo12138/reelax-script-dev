@@ -37,7 +37,7 @@ const ReelaxApi = (() => {
   // 依次向匹配的 reelax tab 发送，取第一个有响应的。
   async function pageSignedFetch(path, method, body) {
     try {
-      const tabs = await browser.tabs.query({ url: '*://reelax.cn/*' });
+      const tabs = await browser.tabs.query({ url: targetUrlPattern() });
       if (!tabs || !tabs.length) return { ok: false, error: 'no-tab' };
       const mtd = (method || 'GET').toUpperCase();
       const bodyPayload = (body === undefined || body === null) ? null : body;
@@ -98,8 +98,12 @@ const ReelaxApi = (() => {
   // ---- 业务端点封装 ----
 
   // 玩家属性：{ ok, player }，player 含 unspentStatPoints / stats.base / stats.total
+  // 新服已无 GET /api/player/stats（源码仅有 POST /api/player/stats/allocate|reset，GET 404）；
+  // 改读 GET /api/me：其 player.stats（base/rod/gear/medals/guild/guildTrophies/artifacts/
+  // reincarnation/total）与旧端点结构一致，且含 unspentStatPoints 与 reincarnation（装备百分比
+  // 天赋基点）。消费方（自动加点/洗点/加点预览面板模型）零适配。
   async function playerStats() {
-    const r = await getJSON('/api/player/stats');
+    const r = await getJSON('/api/me');
     if (!r.ok) return r;
     if (!r.data || !r.data.player) return { ok: false, error: 'no-player' };
     const player = r.data.player;
@@ -215,6 +219,8 @@ const ReelaxApi = (() => {
 
   // 自定义统计：开启一个统计窗口（body: { durationHours }，幂等）
   // 前端：POST /api/fishing/custom-statistics/start  body {durationHours:N}
+  // 注意：官方已在新版下线该功能——线上 POST start 返回 404，GET history 是恒返回 {items:[]}
+  // 的 stub（GitHub 源码 competition.ts 只剩 stub）。保留封装供兼容，monitor 侧检测 404 自动停用调度。
   async function customStatisticsStart(durationHours) {
     return post('/api/fishing/custom-statistics/start', { durationHours: durationHours || 8 });
   }

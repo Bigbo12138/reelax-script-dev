@@ -14,7 +14,7 @@
   if (window.__reelaxPityDisplay__) return;
   window.__reelaxPityDisplay__ = true;
 
-  const API_BASE = 'https://reelax.cn';
+  const API_BASE = location.origin; // 目标网址页面内运行，origin 即游戏站点
   const REFRESH_MS = 60 * 1000;
   const RENDER_MS = 2000;
   const LUCK_BOOST_PCT = 0.25;
@@ -152,24 +152,44 @@
       return snap ? weatherFromBiomesData(snap) : null;
     } catch (_e) { return null; }
   }
-  // ---------- 签名（与扩展 monitor.js / SKILL.md §2.5 一致） ----------
+  // ---------- 签名（对齐新服前端 kL：无 proof 照发，不硬失败） ----------
+  // 新服 /api/me 不再返回 x-arcane-request-proof；旧逻辑取不到 proof 就 throw 'no-proof'，
+  // 导致签名请求永不发出、保底显示永远「加载中」。改为：proof 仅作缓存——从任意 /api 响应头
+  // 捕获回填（captureProof）；无 proof 时不带签名头照常发送（服务器当前放行），与游戏前端
+  // bundle 的 kL 函数、扩展 injector.js 行为一致。
   let proof = null;
   function b64url(buf){ return btoa(String.fromCharCode.apply(null, new Uint8Array(buf))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); }
-  async function refreshProof(){ const res=await fetch(API_BASE+'/api/me',{credentials:'include',headers:{Accept:'application/json'}}); if(!res.ok) throw new Error('me '+res.status); proof=res.headers.get('x-arcane-request-proof'); if(!proof) throw new Error('no-proof'); }
+  function captureProof(res){ try { const p = res && res.headers ? res.headers.get('x-arcane-request-proof') : null; if (p && p !== proof) proof = p; } catch (_e) {} }
+  async function signedHeaders(method, path, bodyStr){
+    const headers = { Accept: 'application/json' };
+    if (proof) {
+      const ts = String(Date.now());
+      const msg = ['v1', method, path, ts, bodyStr || ''].join('\n');
+      const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(proof), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      headers['x-arcane-request-proof'] = proof;
+      headers['x-arcane-request-timestamp'] = ts;
+      headers['x-arcane-request-signature'] = b64url(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg)));
+    }
+    return headers;
+  }
   async function signedGet(path){
-    if(!proof) await refreshProof();
-    const doFetch = async (ts) => { const msg=['v1','GET',path,ts,''].join('\n'); const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(proof),{name:'HMAC',hash:'SHA-256'},false,['sign']); const sig=b64url(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(msg))); return fetch(API_BASE+path,{headers:{Accept:'application/json','x-arcane-request-proof':proof,'x-arcane-request-timestamp':ts,'x-arcane-request-signature':sig}}); };
-    let res=await doFetch(String(Date.now()));
-    if(res.status===403){ await refreshProof(); res=await doFetch(String(Date.now())); }
+    let res = await fetch(API_BASE + path, { headers: await signedHeaders('GET', path, '') });
+    captureProof(res);
+    if (res.status === 403 && proof) { proof = null; res = await fetch(API_BASE + path, { headers: await signedHeaders('GET', path, '') }); captureProof(res); }
     return res;
   }
-  // 签名 POST（§2.5）：msg = v1\nPOST\npath\nts\nbody（body 为 JSON 字符串）
+  // 签名 POST（§2.5）：msg = v1\nPOST\npath\nts\nbody（body 为 JSON 字符串）；无 proof 照发
   async function signedPost(path, body){
-    if(!proof) await refreshProof();
     const bodyStr = (body === undefined || body === null) ? '' : JSON.stringify(body);
-    const doFetch = async (ts) => { const msg=['v1','POST',path,ts,bodyStr].join('\n'); const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(proof),{name:'HMAC',hash:'SHA-256'},false,['sign']); const sig=b64url(await crypto.subtle.sign('HMAC',key,new TextEncoder().encode(msg))); return fetch(API_BASE+path,{method:'POST',headers:{Accept:'application/json','Content-Type':'application/json','x-arcane-request-proof':proof,'x-arcane-request-timestamp':ts,'x-arcane-request-signature':sig,'Idempotency-Key':crypto.randomUUID()},body:bodyStr}); };
-    let res=await doFetch(String(Date.now()));
-    if(res.status===403){ await refreshProof(); res=await doFetch(String(Date.now())); }
+    const send = async () => {
+      const headers = await signedHeaders('POST', path, bodyStr);
+      headers['Idempotency-Key'] = (crypto.randomUUID ? crypto.randomUUID() : '' + Date.now() + Math.random());
+      if (bodyStr) headers['Content-Type'] = 'application/json';
+      return fetch(API_BASE + path, { method: 'POST', headers, body: bodyStr || undefined });
+    };
+    let res = await send();
+    captureProof(res);
+    if (res.status === 403 && proof) { proof = null; res = await send(); captureProof(res); }
     return res;
   }
 

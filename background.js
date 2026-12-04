@@ -31,6 +31,61 @@ function sameOrigin(url, target) {
   }
 }
 
+// ---------- 目标网址派生：origin 同步缓存 ----------
+// manifest 已放宽为全站匹配（*://*/*）以支持自定义游戏网址。api/bridge/monitor/domclick
+// 都需要按「目标网址」（storage.local.targetUrl）派生 origin：tabs.query 过滤、/api/me
+// 探活、webRequest 过滤等。storage 读取是异步的，而 webRequest 回调里需要同步判断，
+// 故维护一个模块级缓存：SW 启动时读一次 storage 校正，之后 storage.onChanged 实时跟进。
+const DEFAULT_TARGET_ORIGIN = 'https://reelax.cn';
+let __targetOrigin = DEFAULT_TARGET_ORIGIN;
+
+function originOf(raw) {
+  try { return new URL(raw).origin; } catch (e) { return DEFAULT_TARGET_ORIGIN; }
+}
+function targetOrigin() { return __targetOrigin; }            // 如 https://reelax.cn
+function targetUrlPattern() { return __targetOrigin + '/*'; } // 如 https://reelax.cn/*（tabs.query 用）
+function isTargetUrl(url) {                                   // webRequest 回调内的轻量过滤
+  return typeof url === 'string' && url.startsWith(__targetOrigin + '/');
+}
+
+// sync-hook.js（主世界响应捕获，document_start）按目标网址【动态注册】：
+// 静态 manifest 匹配无法跟随自定义网址，且主世界脚本读不到 storage 无法自过滤。
+// 注册持久化（persistAcrossSessions），仅当网址变化时才重注册。
+const SYNC_HOOK_SCRIPT_ID = 'reelax-sync-hook';
+async function applySyncHookRegistration() {
+  try {
+    if (!chrome.scripting || !chrome.scripting.registerContentScripts) return;
+    const matches = [targetUrlPattern()];
+    const existing = await chrome.scripting.getRegisteredContentScripts();
+    const old = (existing || []).find((s) => s.id === SYNC_HOOK_SCRIPT_ID);
+    if (old && JSON.stringify(old.matches || []) === JSON.stringify(matches)) return; // 已是最新
+    if (old) await chrome.scripting.unregisterContentScripts({ ids: [SYNC_HOOK_SCRIPT_ID] });
+    await chrome.scripting.registerContentScripts([{
+      id: SYNC_HOOK_SCRIPT_ID,
+      matches,
+      js: ['scripts/sync-hook.js'],
+      runAt: 'document_start',
+      allFrames: false,
+      world: 'MAIN',
+      persistAcrossSessions: true,
+    }]);
+  } catch (e) {
+    console.warn('[Reelax 助手] 注册响应捕获脚本(sync-hook)失败:', e);
+  }
+}
+
+// 目标网址变化：更新缓存 + 重注册 sync-hook + 自动刷新已打开的目标标签页（让脚本立即装上）
+async function onTargetUrlChanged(newUrl) {
+  __targetOrigin = originOf(newUrl);
+  applySyncHookRegistration();
+  try {
+    const tabs = await browser.tabs.query({ url: targetUrlPattern() });
+    for (const t of tabs) {
+      try { await browser.tabs.reload(t.id); } catch (e) { /* 标签页已关闭忽略 */ }
+    }
+  } catch (e) { /* 忽略 */ }
+}
+
 // tabId -> 上一次注入时使用的 url，避免同一页面重复注入
 const lastInjected = new Map();
 let refreshTimer = null;
@@ -203,10 +258,21 @@ async function setupRefresh() {
   }, min * 60 * 1000);
 }
 
-browser.storage.onChanged.addListener((_changes, area) => {
-  if (area === 'local') setupRefresh();
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local') return;
+  // 目标网址变化：更新 origin 缓存 + 重注册 sync-hook + 自动刷新已打开的目标标签页
+  const c = changes.targetUrl;
+  if (c && typeof c.newValue === 'string' && c.newValue && c.newValue !== c.oldValue) {
+    onTargetUrlChanged(c.newValue);
+  }
+  setupRefresh();
 });
 
+// SW 启动：从 storage 恢复目标网址 origin 缓存，并确保 sync-hook 动态注册与配置一致
+getConfig().then((cfg) => {
+  __targetOrigin = originOf(cfg.targetUrl);
+  applySyncHookRegistration();
+}).catch(() => {});
 setupRefresh();
 
 // ---------- 主世界核心脚本注入（CSP 免疫） ----------

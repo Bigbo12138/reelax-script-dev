@@ -5,6 +5,31 @@ const DEFAULTS = {
 
 function el(id) { return document.getElementById(id); }
 
+// ---------- 游戏网址输入框：归一化 + 保存 ----------
+// 保存到 storage.local.targetUrl 后，后台（background.js onTargetUrlChanged）会自动
+// 重注册 sync-hook 并刷新已打开的目标标签页，全部功能随即跟随新网址。
+function normalizeTargetUrl(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s)) s = 'https://' + s; // 裸域名补 https://
+  return new URL(s).href; // 非法输入抛异常；裸域名补全为 https://xxx/
+}
+
+function bindTargetUrlInput() {
+  const input = el('url');
+  if (!input) return;
+  input.addEventListener('change', async () => { // 回车或失焦触发
+    let normalized = '';
+    try { normalized = normalizeTargetUrl(input.value); } catch (e) { /* 非法输入按空处理 */ }
+    let cfg;
+    try { cfg = { ...DEFAULTS, ...(await browser.storage.local.get(DEFAULTS)) }; } catch (e) { cfg = { ...DEFAULTS }; }
+    if (!normalized) { input.value = cfg.targetUrl; return; } // 空或非法：回填已保存值
+    input.value = normalized; // 显示为规范形式
+    if (normalized === cfg.targetUrl) return; // 未变化，不触发后台刷新
+    try { await browser.storage.local.set({ targetUrl: normalized }); } catch (e) { console.error('[popup] 保存游戏网址失败:', e); }
+  });
+}
+
 // ---------- 比赛加点预览：由后台 monitor 通过 reelax-stat-plan 消息代算 plan，此处不再重复实现 ----------
 const STAT_CN = { strength: '力量', intelligence: '智力', luck: '运气', endurance: '耐力' };
 
@@ -1221,12 +1246,15 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // 游戏网址输入框（标题下方）：变更即保存，后台自动刷新生效
+  bindTargetUrlInput();
+
   // 异步初始化数据渲染（失败不阻塞按钮）
   (async () => {
     try {
       const cfg = { ...DEFAULTS, ...(await browser.storage.local.get(DEFAULTS)) };
       const urlEl = el('url');
-      if (urlEl) urlEl.textContent = cfg.targetUrl;
+      if (urlEl) urlEl.value = cfg.targetUrl;
     } catch (e) { console.error('[popup] 读取配置失败:', e); }
 
     // 读取后台 UI 状态快照。

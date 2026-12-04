@@ -1,13 +1,21 @@
 // injector.js —— 内容脚本：把核心脚本注入页面「主世界」
 //
-// 由 manifest.json 的 content_scripts 声明，Firefox 保证在目标网站的每个页面
-// 加载时自动运行，不依赖后台脚本、存储配置或注入时机，因此 100% 生效。
+// 由 manifest.json 的 content_scripts 声明（matches 已放宽为 *://*/*，以支持自定义
+// 游戏网址），本脚本开头先按 storage.local.targetUrl 自过滤：仅当页面 origin 与
+// 「目标网址」一致时才工作，其余页面直接退出，零开销、不触碰任何页面。
 //
-// 核心脚本（自动登录、聚合面板）通过 <script> 标签注入页面主世界，
+// 核心脚本（自动登录、聚合面板）经后台 chrome.scripting 注入页面主世界，
 // 与油猴脚本 @grant none 的行为一致，可访问页面 DOM 和全局变量。
 
-(() => {
+(async () => {
   'use strict';
+
+  // 自过滤门禁：仅「目标网址」（storage.local.targetUrl）匹配的页面才注入/工作。
+  // 读取失败时按不匹配处理（宁可不注入，不误伤无关网站）。
+  try {
+    const cfg = await browser.storage.local.get({ targetUrl: 'https://reelax.cn/' });
+    if (location.origin !== new URL(cfg.targetUrl).origin) return;
+  } catch (_e) { return; }
 
   const CORE_SCRIPTS = ['日志收集.js', '自动登录.js', '聚合.js', '日报采集.js']; // 强制脚本：始终注入（日志收集 / 自动登录 / 聚合主脚本 / 日报采集页版本）
   const ALL_SCRIPTS = ['日志收集.js', '自动登录.js', '聚合.js', '自动出售库存.js', '自动加点.js', '自动补满次数.js', '保底显示.js', '一键市场.js', '装备属性占比.js', '装备初始价显示.js', '以物易物价格.js', '交换填单助手.js']; // 可注入全集（含可选脚本）；market_events.js 已取消注入（游戏 SSE 不可用）; sync-hook.js 由 manifest 以 world:'MAIN' 注入
@@ -129,8 +137,8 @@
 
   (async () => {
     // 注入登录凭据配置（若 run.sh 已生成），再注入核心脚本
-    // 注：主世界 sync-hook 已由 manifest 以 content_scripts + world:MAIN + document_start
-    //     独立注入（见 scripts/sync-hook.js），无需在此处理。
+    // 注：主世界 sync-hook 由后台按目标网址动态注册（background.js
+    //     applySyncHookRegistration，world:MAIN + document_start），无需在此处理。
     try {
       // login_credentials.js 为运行期可选生成（run.sh 生成），与核心脚本一样经后台
       // chrome.scripting.executeScript({world:'MAIN'}) 注入；不存在则后台注入无结果，忽略。
@@ -223,7 +231,7 @@ function _forwardSync(text) {
     try {
       const mtd = (method || 'GET').toUpperCase();
       const bodyStr = (body === undefined || body === null) ? '' : JSON.stringify(body);
-      const base = 'https://reelax.cn';
+      const base = location.origin; // 自过滤门禁已确保页面 origin = 目标网址 origin
 
       const getProof = async () => {
         if (window[API_PROOF_KEY]) return window[API_PROOF_KEY];
@@ -233,30 +241,41 @@ function _forwardSync(text) {
         window[API_PROOF_KEY] = p;
         return p;
       };
+      // 与游戏前端一致：任何 /api 响应头里的新 proof 都捕获缓存（游戏在 bundle 里对每个
+      // 响应执行 headers.get('x-arcane-request-proof') 回填；新服 /api/me 不发 proof，
+      // proof 只可能出现在个别响应里，因此每次响应都顺手检查）。
+      const captureProof = (r) => {
+        try {
+          const p = r && r.headers ? r.headers.get('x-arcane-request-proof') : null;
+          if (p && p !== window[API_PROOF_KEY]) window[API_PROOF_KEY] = p;
+        } catch (_e) { /* 忽略 */ }
+      };
 
       const doFetch = async (proof) => {
-        const ts = String(Date.now());
-        const msg = ['v1', mtd, path, ts, bodyStr].join('\n');
-        const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(proof), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-        const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg));
-        let sigText = '';
-        try {
-          sigText = btoa(String.fromCharCode.apply(null, new Uint8Array(sigBuf)))
-            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-        } catch (e) {
-          // btoa 对某些编码失败时用分块转换
-          const bytes = new Uint8Array(sigBuf);
-          let bin = '';
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-          sigText = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        const headers = { Accept: 'application/json' };
+        if (proof) {
+          // 与游戏前端一致（bundle 函数 kL）：有 proof 才签名；无 proof 时【照常发送】，
+          // 只是不带签名头（新服可能不发放 proof，硬等 proof 会导致全部请求失败）。
+          const ts = String(Date.now());
+          const msg = ['v1', mtd, path, ts, bodyStr].join('\n');
+          const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(proof), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+          const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(msg));
+          let sigText = '';
+          try {
+            sigText = btoa(String.fromCharCode.apply(null, new Uint8Array(sigBuf)))
+              .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          } catch (e) {
+            // btoa 对某些编码失败时用分块转换
+            const bytes = new Uint8Array(sigBuf);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            sigText = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+          }
+          headers['x-arcane-request-proof'] = proof;
+          headers['x-arcane-request-timestamp'] = ts;
+          headers['x-arcane-request-signature'] = sigText;
         }
-        const headers = {
-          Accept: 'application/json',
-          'x-arcane-request-proof': proof,
-          'x-arcane-request-timestamp': ts,
-          'x-arcane-request-signature': sigText,
-          'idempotency-key': (crypto.randomUUID ? crypto.randomUUID() : '' + Date.now() + Math.random()),
-        };
+        headers['idempotency-key'] = (crypto.randomUUID ? crypto.randomUUID() : '' + Date.now() + Math.random());
         if (bodyStr) headers['content-type'] = 'application/json';
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), API_FETCH_TIMEOUT_MS_);
@@ -268,23 +287,22 @@ function _forwardSync(text) {
             body: bodyStr || undefined,
             signal: ctrl.signal,
           });
+          captureProof(r);
           return r;
         } finally {
           clearTimeout(timer);
         }
       };
 
-      let proof = await getProof();
-      if (!proof) return { ok: false, error: 'no-proof' };
+      const proof = await getProof(); // 可能为 null（新服不发放 proof）→ 无签名照发，与游戏前端一致
       let r = await doFetch(proof);
-      // proof 失效 → 重置重取一弊再试一次
+      // proof 失效 → 重置重取一次再试
       if (r.status === 403) {
         const probe = await r.clone().text();
         if (/REQUEST_SIGNATURE_INVALID/.test(probe)) {
           window[API_PROOF_KEY] = null;
-          proof = await getProof();
-          if (!proof) return { ok: false, error: 'no-proof' };
-          r = await doFetch(proof);
+          const proof2 = await getProof();
+          r = await doFetch(proof2);
         }
       }
       return { ok: r.ok, status: r.status, body: await r.text() };

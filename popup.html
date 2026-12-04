@@ -6,7 +6,8 @@
   <style>
     body { font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif; width: 260px; margin: 0; padding: 14px; color: #222; }
     h1 { font-size: 15px; margin: 0 0 4px; }
-    .url { font-size: 12px; color: #777; word-break: break-all; margin-bottom: 10px; }
+    #url { width: 100%; box-sizing: border-box; font-size: 12px; padding: 6px 8px; border: 1px solid #ddd; border-radius: 6px; color: #444; background: #fff; margin-bottom: 10px; }
+    #url:focus { outline: none; border-color: #ff8c1a; }
     .status { background: #f7f7f7; border: 1px solid #eee; border-radius: 8px; padding: 10px; margin-bottom: 10px; font-size: 12px; line-height: 1.8; }
     .status .row { display: flex; justify-content: space-between; }
     .status .key { color: #666; }
@@ -28,7 +29,8 @@
 </head>
 <body>
   <h1>🍊 Reelax 助手</h1>
-  <div class="url" id="url">加载中…</div>
+  <input type="text" id="url" placeholder="游戏网址" spellcheck="false"
+         title="游戏网址（回车或点击其它处保存）。扩展全部功能自动跟随新网址，保存后已打开的游戏页会自动刷新。" />
   <div class="tabs">
     <button type="button" class="tab active" id="tab-game">🎣 游戏</button>
     <button type="button" class="tab" id="tab-monitor">📊 监控</button>

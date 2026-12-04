@@ -407,9 +407,9 @@
         if (biomes403Count >= 2 && !biomes403Reloading) {
           biomes403Reloading = true;
           log('连续 403，跳转首页恢复会话', 'warn');
-          // 落到站点首页（https://reelax.cn/）做整页冷启动，重建会话与签名
+          // 落到站点首页做整页冷启动，重建会话与签名
           setTimeout(() => {
-            window.location.href = 'https://reelax.cn/';
+            window.location.href = location.origin + '/';
           }, 500);
         }
       }
@@ -691,10 +691,13 @@
     _signedProof = null;
   }
 
-  // 计算签名并返回三个请求头
+  // 计算签名并返回请求头；新服 /api/me 不再返回 proof → 无 proof 时返回不带签名头的普通头
+  //（对齐游戏前端 bundle 的 kL：无 proof 照常发送，不再抛 no-proof 硬失败，服务器当前放行）。
   async function _signedSign(method, path, body) {
     const proof = await _signedGetProof();
-    if (!proof) throw new Error('no-proof-from-/api/me');
+    if (!proof) {
+      return { Accept: 'application/json' };
+    }
     const ts = String(Date.now());
     const msg = ['v1', method.toUpperCase(), path, ts, body || ''].join('\n');
     const key = await crypto.subtle.importKey(
@@ -710,6 +713,14 @@
     };
   }
 
+  // 从任意 /api 响应头捕获 proof 回填缓存（新服 proof 只出现在个别响应里）
+  function _signedCaptureProof(res) {
+    try {
+      const p = res && res.headers ? res.headers.get('x-arcane-request-proof') : null;
+      if (p && p !== _signedProof) _signedProof = p;
+    } catch (_e) { /* ignore */ }
+  }
+
   // 签名后 GET，返回 JSON；403 REQUEST_SIGNATURE_INVALID 时自动重置 proof 重试一次
   async function signedGet(path, timeoutMs = 15000) {
     const controller = new AbortController();
@@ -723,6 +734,7 @@
           headers: sigHeaders,
           signal: controller.signal,
         });
+        _signedCaptureProof(res);
         if (res.status === 403 && !retried) {
           const probe = await res.clone().text();
           if (/REQUEST_SIGNATURE_INVALID/.test(probe)) {
@@ -2549,7 +2561,7 @@
           log('网络持续异常，刷新页面以恢复会话/网络', 'warn');
           setTimeout(() => { window.location.reload(); }, 500);
         } else {
-          log('网络请求失败（reelax.cn 暂时不可达），将自动重试', 'warn');
+          log('网络请求失败（游戏站点暂时不可达），将自动重试', 'warn');
         }
       }
     } finally {

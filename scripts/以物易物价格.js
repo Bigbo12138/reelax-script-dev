@@ -1542,7 +1542,7 @@
           const segs = String(minFishId).split('_');
           const biome = segs.length >= 2 ? segs.slice(0, 2).join('_') : '';
           const search = stripBracket(minName); // 去掉 [Bxx] 前缀（用于搜索链接）
-          const url = 'https://reelax.cn/market?fishSearch=' + encodeURIComponent(search) +
+          const url = location.origin + '/market?fishSearch=' + encodeURIComponent(search) +
             '&fishBiome=' + encodeURIComponent(biome);
           fishLab.textContent = minName; // 显示为「[B13] 星风鲸歌姬」
           // 不走 <a> 默认导航（会被 SPA 路由拦截导致不跳转），改用控件显式设置跳转

@@ -55,11 +55,12 @@ description: Reelax 钓鱼游戏浏览器脚本开发与运维技能。当用户
 
 页面脚本（聚合.js）已移除断线重连，掉线/登录态/proof 全部由扩展后台 `monitor.js` 负责，不依赖页面注入：
 
-- **心跳**：`webRequest.onCompleted` 监听 `*://reelax.cn/api/*`，fishing/sync|state 请求更新 `lastActivityAt`；顺带从任何响应头捕获 `x-arcane-request-proof` 实时更新 proof。
+- **心跳**：`webRequest.onCompleted` 监听 `*://*/api/*`（回调内按目标网址过滤），fishing/sync|state 请求更新 `lastActivityAt`；顺带从任何响应头捕获 `x-arcane-request-proof` 实时更新 proof。
 - **sync 数据捕获**：`webRequest.filterResponseData` 读取 fishing/sync|state 响应体（原样 write 回，不阻塞页面），提取精选字段（剩余杆数/本批次金币/今日净赚/等级金币/船信息/在线人数）存 `__monitorStatus.sync`，popup「游戏状态」区块展示。
 - **proof 主动验证**：每 `proofCheckSec`（默认 30s）fetch `/api/me`，200 则登录态正常 + 刷新 proof；非 200 判定登录失效 → 刷新页面恢复。
-- **掉线检测**：每 15s 检查，超过 `offlineCheckMin`（默认 2 分钟）无心跳 → 刷新所有 reelax.cn 标签页；启动有 60s 宽限期。
+- **掉线检测**：每 15s 检查，超过 `offlineCheckMin`（默认 2 分钟）无心跳 → 刷新所有目标网址标签页；启动有 60s 宽限期。
 - **防死循环**：刷新冷却 `reloadCooldownSec`（默认 60s），冷却期内不再刷新。
+- **游戏网址自定义**：目标网址存 `storage.local.targetUrl`（popup 标题下输入框 / 设置页均可改，保存即生效）。manifest 已放宽为全站匹配 `*://*/*`：injector.js 按 targetUrl 自过滤（仅目标页面注入），sync-hook.js 由后台按目标网址**动态注册**（`applySyncHookRegistration`），background 维护 origin 同步缓存（`targetOrigin()/targetUrlPattern()/isTargetUrl`）供各模块派生 tabs.query 过滤、`/api/me` 探活与 webRequest 过滤；网址变化时自动重注册 sync-hook 并刷新已打开的目标标签页。
 - **统一 webhook 通知**：扩展持有 `webhookUrl`（设置页配），发掉线/登录失效/加点通知；页面脚本通过 `window.postMessage({__reelaxWebhook:true,text})` → injector.js → `runtime.sendMessage({type:'reelax-webhook'})` 调扩展发（聚合.js 的切图/切图异常通知走此通道，页面不再自己 fetch webhook）。
 - **自动加点**：sync 检测 `playerPatch.unspentStatPoints > 0` → 签名调 `/api/player/stats/allocate` 一次性全加（目标属性 `statTarget` 配置，默认运气）。**签名复用 bridge.js**（monitor 的 `signedFetch` 包装 `bridgeSignedRequest`，403 自动 `bridgeResetProof` 重试；monitor 从 webRequest 响应头捕获的新 proof 回填 `bridgeUpdateProof`，桥签名一直用最新令牌）。
 - **自动加专精**：每 10 分钟把当前地图（`sync.boatBiomeId`）专精点全投：`/api/mastery/{mapId}/contribute-all`（无请求体，页面上下文签名）。

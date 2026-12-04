@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Reelax 助手",
-  "version": "2.7.1",
+  "version": "3.0.0",
   "description": "浏览器启动时自动打开 reelax.cn，并向该站点注入可配置的 JS 脚本（如自动补满次数）。Chrome MV3 版本。",
   "homepage_url": "https://reelax.cn/",
   "permissions": [
@@ -14,7 +14,7 @@
     "alarms"
   ],
   "host_permissions": [
-    "*://reelax.cn/*",
+    "*://*/*",
     "*://static.cloudflareinsights.com/*",
     "https://open.feishu.cn/*",
     "http://127.0.0.1/*"
@@ -28,14 +28,7 @@
   },
   "content_scripts": [
     {
-      "matches": ["*://reelax.cn/*"],
-      "js": ["scripts/sync-hook.js"],
-      "run_at": "document_start",
-      "all_frames": false,
-      "world": "MAIN"
-    },
-    {
-      "matches": ["*://reelax.cn/*"],
+      "matches": ["*://*/*"],
       "js": ["chrome-polyfill.js", "injector.js"],
       "run_at": "document_idle",
       "all_frames": false
@@ -48,7 +41,7 @@
   "web_accessible_resources": [
     {
       "resources": ["scripts/*"],
-      "matches": ["*://reelax.cn/*"]
+      "matches": ["*://*/*"]
     }
   ]
 }

@@ -1,11 +1,11 @@
 // monitor.js —— Reelax 助手扩展后台监控模块
 //
 // 职责（统一由扩展接管在线监控，页面脚本不再各自刷新）：
-//   1. 心跳监控：webRequest 监听 reelax.cn 的 fishing/sync|state 请求，作为游戏在线心跳
+//   1. 心跳监控：webRequest 监听游戏站点的 fishing/sync|state 请求，作为游戏在线心跳
 //   2. proof 自动验证（双通道）：
 //      - 被动：任何 /api 响应头里的 x-arcane-request-proof 实时捕获
 //      - 主动：每 proofCheckSec（默认 30s）fetch /api/me 验证登录态并刷新 proof
-//   3. 掉线检测：超过 offlineCheckMin 分钟无心跳 → 刷新所有 reelax.cn 标签页恢复
+//   3. 掉线检测：超过 offlineCheckMin 分钟无心跳 → 刷新所有目标网址标签页恢复
 //   4. 登录失效检测：/api/me 非 200 → 刷新标签页恢复登录态
 //
 // 刷新带冷却（reloadCooldownSec），防止掉线死循环反复刷新。
@@ -609,7 +609,7 @@ async function reloadTabs(reason) {
   console.warn(`[monitor] ${reasonText}，刷新 reelax 页面恢复`);
   sendWebhook(`[Reelax] ${reasonText}，已自动刷新页面恢复`);
   try {
-    const tabs = await browser.tabs.query({ url: '*://reelax.cn/*' });
+    const tabs = await browser.tabs.query({ url: targetUrlPattern() });
     for (const t of tabs) browser.tabs.reload(t.id);
   } catch (e) {
     m.lastError = String(e);
@@ -667,6 +667,8 @@ function buildStatsSuffix() {
 browser.webRequest.onCompleted.addListener((details) => {
   if (!m.enabled) return;
   const url = details.url || '';
+  // 全站过滤：manifest 放宽为 *://*/* 后，其它站点的 /api 响应也会进来，只处理目标网址
+  if (!isTargetUrl(url)) return;
   // 心跳信号：fishing/sync 或 fishing/state
   if (/\/api\/fishing\/(sync|state)(\?|$)/.test(url)) {
     m.lastActivityAt = Date.now();
@@ -687,7 +689,7 @@ browser.webRequest.onCompleted.addListener((details) => {
       if (typeof bridgeUpdateProof === 'function') bridgeUpdateProof(h.value);
     }
   } catch (e) { /* 忽略 */ }
-}, { urls: ['*://reelax.cn/api/*'] }, ['responseHeaders']);
+}, { urls: ['*://*/api/*'] }, ['responseHeaders']);
 
 // ---------- 签名请求 ----------
 // 统一走 api.js 的 ReelaxApi.*（页面上下文签名）。proof 令牌由 bridge.js 维护，
@@ -2355,6 +2357,8 @@ function startAllocateCheck() {
 function setupSyncCapture() {
   if (!browser.webRequest || typeof browser.webRequest.filterResponseData !== 'function') return;
   browser.webRequest.onBeforeRequest.addListener((details) => {
+    // 全站过滤：只捕获目标网址的响应（manifest 放宽为 *://*/* 后）
+    if (!isTargetUrl(details.url)) return;
     const filter = browser.webRequest.filterResponseData(details.requestId);
     const decoder = new TextDecoder('utf-8');
     let text = '';
@@ -2370,7 +2374,7 @@ function setupSyncCapture() {
     filter.onerror = () => {
       try { filter.disconnect(); } catch (_) {}
     };
-  }, { urls: ['*://reelax.cn/api/fishing/sync*', '*://reelax.cn/api/fishing/state*'] }, ['blocking']);
+  }, { urls: ['*://*/api/fishing/sync*', '*://*/api/fishing/state*'] }, ['blocking']);
 }
 
 // 从 sync 响应体提取展示字段
@@ -2699,7 +2703,7 @@ function startOfflineCheck() {
 function doProbeBeforeReload(doReload) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 8000);
-  fetch('https://reelax.cn/api/me', {
+  fetch(targetOrigin() + '/api/me', {
     credentials: 'include',
     headers: { Accept: 'application/json' },
     signal: ctrl.signal,
@@ -2731,7 +2735,7 @@ async function checkLoginAndProof() {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 10000);
-    const r = await fetch('https://reelax.cn/api/me', {
+    const r = await fetch(targetOrigin() + '/api/me', {
       credentials: 'include',
       headers: { Accept: 'application/json' },
       signal: ctrl.signal,
@@ -3837,7 +3841,7 @@ function gearWatchDetailText(o) {
   const stars = gear.qualityStars ? '★'.repeat(Math.max(1, Number(gear.qualityStars) || 1)) : '';
   const rar = encodeURIComponent(gear.rarity || '');
   const slot = encodeURIComponent(gear.slot || '');
-  const marketUrl = `https://reelax.cn/market?gearRarities=${rar}&gearSlot=${slot}&gearSort=price&market=gear`;
+  const marketUrl = `${targetOrigin()}/market?gearRarities=${rar}&gearSlot=${slot}&gearSort=price&market=gear`;
   return `${gear.name || '未知装备'}(${gear.rarity || '?'}·${gearSlotCN(gear.slot)})`
     + ` 品质${gear.quality || 0} ${stars} 强化+${gear.upgradeLevel || 0}`
     + `\n价格 ${formatGearGold(o.limitUnitPrice)} · ${statStr}`
@@ -4349,7 +4353,7 @@ async function findBoostWeatherOptimalBiome() {
 // 用于「目标图天气非最优 → 让聚合切到纯天气最优点」。对匹配的 reelax 标签页逐一尝试。
 function notifyReelaxSwitchBiome(biomeId, biomeName, weatherId, xp, fromBiomeId) {
   try {
-    browser.tabs.query({ url: '*://reelax.cn/*' }).then(function (tabs) {
+    browser.tabs.query({ url: targetUrlPattern() }).then(function (tabs) {
       if (!tabs || !tabs.length) return;
       for (const t of tabs) {
         browser.tabs.sendMessage(t.id, {
@@ -4370,7 +4374,7 @@ function notifyReelaxSwitchBiome(biomeId, biomeName, weatherId, xp, fromBiomeId)
 // 经 injector.js 转发到 window.postMessage({__reelaxMapHold, __reelaxMapHoldId})。对所有 reelax 标签页广播。
 function notifyPityMapHold(on, mapId) {
   try {
-    browser.tabs.query({ url: '*://reelax.cn/*' }).then(function (tabs) {
+    browser.tabs.query({ url: targetUrlPattern() }).then(function (tabs) {
       if (!tabs || !tabs.length) return;
       for (const t of tabs) {
         browser.tabs.sendMessage(t.id, { type: 'reelax-map-hold', on: !!on, mapId: on ? (mapId || '') : '' })
@@ -5053,6 +5057,14 @@ async function openCustomStatIfDue() {
     }
     const r = await ReelaxApi.customStatisticsStart(CUSTOM_STAT_DURATION);
     console.log('[Daily] 自动开启自定义统计窗口:', CUSTOM_STAT_DURATION + 'h', r && (r.ok ? 'ok' : r.body));
+    // 官方已下线自定义统计（新服 POST start 返回 404，GET history 恒为空 stub）：
+    // 检测到 404 即停用调度器，避免每个开窗点（7/15/23）都白发请求。SW 重启后标志复位，
+    // 最多每个开窗点再探测一次即再次停用，无害。
+    if (r && !r.ok && r.status === 404) {
+      console.warn('[Daily] 服务器已下线自定义统计（POST start 404），停用自动开窗调度');
+      stopCustomStatScheduler();
+      return;
+    }
     // 无论成功与否都进入冷却，避免同一窗口内重复打 start（尤其 RATE_LIMITED）
     _customStatNextAllowAt = Date.now() + 10 * 60 * 1000;
   } catch (e) {

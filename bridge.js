@@ -109,7 +109,7 @@ async function bridgeFetch(url, init = {}, timeoutMs = BRIDGE_FETCH_TIMEOUT_MS) 
 // ---- proof 令牌维护（monitor.js 会调用 bridgeUpdateProof 回填最新令牌）----
 async function bridgeGetProof() {
   if (bridgeProof) return bridgeProof;
-  const meRes = await bridgeFetch('https://reelax.cn/api/me', {
+  const meRes = await bridgeFetch(targetOrigin() + '/api/me', {
     credentials: 'include',
     headers: { Accept: 'application/json' },
   });
@@ -207,7 +207,7 @@ async function bridgeHandleRequest(msg) {
       });
       return;
     }
-    // 通用 DOM 点击虚拟路径：/__domclick 调用 DomFallback.click(body) 在页面主世界点击任意元素
+    // 诊断虚拟路径：/__domclick 调用 DomFallback.click(body) 在页面主世界点击任意元素
     // body: { selector, text?, all?, match?, beforeClick?, extraConfirm?, maxClicks? }
     if (msg.path === '/__domclick') {
       const body = (msg.body && typeof msg.body === 'object') ? msg.body : {};
@@ -217,6 +217,14 @@ async function bridgeHandleRequest(msg) {
       } else {
         bridgeSend({ id: msg.id, status: 500, ok: false, error: 'DomFallback not available', data: null });
       }
+      return;
+    }
+    // 诊断虚拟路径：/__reload 重载扩展自身（先回包确认，300ms 后执行 chrome.runtime.reload）。
+    // 用于改完扩展代码后远程重载（MV3 无其他远程重载途径）；重载会断开所有桥连接并孤儿化
+    // 已开页面的 content script，重载后必须刷新游戏页。
+    if (msg.path === '/__reload' && (msg.method || 'POST').toUpperCase() === 'POST') {
+      bridgeSend({ id: msg.id, status: 200, ok: true, data: { reloading: true } });
+      setTimeout(() => { try { chrome.runtime.reload(); } catch (e) { /* ignore */ } }, 300);
       return;
     }
     const res = await ReelaxApi.pageSignedFetch(msg.path, msg.method || 'GET',
@@ -233,6 +241,7 @@ async function bridgeHandleRequest(msg) {
       id: msg.id,
       status: (res && res.status) || 0,
       ok: !!(res && res.ok),
+      error: (res && res.error) || undefined, // 透传失败原因（no-tab/no-handler/no-proof 等），否则诊断盲区
       data,
       raw: (res && res.body) || '',
     });
@@ -305,7 +314,7 @@ function bridgeConnect() {
 // bridge.js 只同步登录态/proof 到 __bridgeStatus 供 popup 展示，避免两个模块同时刷新页面。
 async function checkLogin() {
   try {
-    const r = await bridgeFetch('https://reelax.cn/api/me', {
+    const r = await bridgeFetch(targetOrigin() + '/api/me', {
       credentials: 'include',
       headers: { Accept: 'application/json' },
     });
