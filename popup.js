@@ -119,6 +119,54 @@ async function refreshAllocPlan() {
   }
 }
 
+// ---------- 脚本更新（popup 面板：检查更新 → Python 桥比对 GitHub Release 并覆盖本地目录） ----------
+// 结果协议（bridge.js 透传 Python ws_bridge.py run_self_update 的返回）：
+//   { ok, action:'up-to-date'|'updated', localVersion, remoteVersion, message,
+//     writtenCount?, written?, skipped?, targetDir?, error? }
+function renderUpdate(res) {
+  const localEl = el('up-local'), remoteEl = el('up-remote'), statusEl = el('up-status'), noteEl = el('up-note');
+  const r = res || {};
+  if (localEl) {
+    const cur = r.localVersion || (chrome.runtime.getManifest ? chrome.runtime.getManifest().version : '');
+    localEl.textContent = cur ? 'v' + cur : '—';
+  }
+  if (remoteEl) remoteEl.textContent = r.remoteVersion ? 'v' + r.remoteVersion : '—';
+  if (!r.ok) {
+    if (statusEl) { statusEl.textContent = '❌ 失败'; statusEl.className = 'bad'; }
+    if (noteEl) noteEl.textContent = r.error || '未知错误';
+    return;
+  }
+  if (r.action === 'updated') {
+    if (statusEl) { statusEl.textContent = '✅ 已更新'; statusEl.className = 'ok'; }
+    if (noteEl) noteEl.textContent = (r.message || '') + ' 扩展即将自动重载，游戏页会自动刷新…';
+  } else {
+    if (statusEl) { statusEl.textContent = '✅ 已是最新'; statusEl.className = 'ok'; }
+    if (noteEl) noteEl.textContent = r.message || '';
+  }
+}
+
+function setupUpdatePanel() {
+  const btn = el('up-check');
+  if (!btn) return;
+  const localEl = el('up-local');
+  if (localEl) {
+    try { localEl.textContent = 'v' + chrome.runtime.getManifest().version; } catch (e) { localEl.textContent = '—'; }
+  }
+  btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    const statusEl = el('up-status');
+    if (statusEl) { statusEl.textContent = '… 检查中'; statusEl.className = ''; }
+    try {
+      const res = await browser.runtime.sendMessage({ type: 'reelax-self-update' });
+      renderUpdate(res || { ok: false, error: '后台无响应' });
+    } catch (e) {
+      renderUpdate({ ok: false, error: String(e && e.message || e) });
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 function setupAllocControls() {
   const eEl = el('al-endurance');
   if (eEl) eEl.addEventListener('change', () => {
@@ -1292,6 +1340,7 @@ document.addEventListener('DOMContentLoaded', () => {
     renderFishSell();
     renderGearWatch();
     setupFishSellControls();
+    setupUpdatePanel();
     setupAutoBoostControl();
     startGuildBoostCountdown(); // 公会增益剩余秒级倒计时
     setupTabs();

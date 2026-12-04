@@ -4,6 +4,18 @@
 
 > 版本递增规则：破坏性修改 → MAJOR+1（高位清零）；向下兼容新功能 → MINOR+1；向下兼容 Bug 修复 → PATCH+1；升高位后低位清零。
 
+## [v3.1.0] - 2026-12-04
+
+### 新功能：扩展内一键「检查更新」（一键升级到最新 Release）
+- `popup.html` / `popup.js`：新增「脚本更新」面板 —— 显示当前版本、远端版本、状态与说明，底部 **检查更新** 按钮。点击后经后台 → Python 桥比对版本，发现新版自动下载并覆盖到本地扩展目录。
+- `bridge.js`：新增消息 `reelax-self-update` 转发与结果等待（`bridgeSelfUpdate()`，超时 600s）；结果 `action === 'updated'` 时写入 `reelax-pending-update-reload` 标志并 **1.5s 后自动重载扩展**；SW 启动时 `bridgeRefreshTabsAfterUpdate()` 读到标志会刷新所有游戏页（重载会孤儿化旧 content script，必须刷新；超过 3 分钟的标志视为陈旧不刷）。
+- `devtools/ws_bridge.py`：
+  - `run_self_update(force, target_dir)`：读本地 `manifest.json` 版本 → 经 `gh-proxy` 拉远端 `main` 分支 `manifest.json` 版本 → 数值比较 → 下载对应 Release zip（`gh-proxy` 前缀）→ 剥单层根目录并校验含 `manifest.json` → **先解压到临时目录再逐文件覆盖（overlay，绝不删除本地文件）**。
+  - 安全检查：路径穿越过滤（`..`/绝对路径）、跳过 `__pycache__` / `.git`、Windows 文件占用时重试 3 次、并发锁 `_self_update_lock`、600s 超时。
+  - WebSocket 消息 `{type:'reelax-self-update', rid, force}` 后台线程执行后回 `{type:'reelax-self-update-result', rid, ...}`，不阻塞读循环。
+  - CLI 诊断虚拟路径 `POST /__self-update`（body 可带 `force` / `targetDir`），便于命令行直接触发。
+- 说明：自更新只覆盖发布包内的文件；`data/`、`scripts/login_credentials.js`、`__pycache__` 等本地/运行期文件不在包内，天然不受影响。需本地 Python 桥保持连接。
+
 ## [v3.0.0] - 2026-12-04
 
 ### 破坏性变更：游戏网址可自定义（不再写死 reelax.cn）

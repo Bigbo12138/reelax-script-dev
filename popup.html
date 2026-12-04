@@ -144,6 +144,13 @@
     <div class="row"><span class="key">历史(最近10条)</span></div>
     <div id="ab-history" style="max-height:130px;overflow-y:auto;font-size:11px;line-height:1.6;word-break:break-all;"></div>
   </div>
+  <div class="status panel" id="update-panel">
+    <div class="row" style="justify-content:flex-start;align-items:center;gap:6px;"><span class="key" style="font-weight:700;">脚本更新</span><span id="up-status" class="ok">—</span></div>
+    <div class="row"><span class="key">当前版本</span><span id="up-local">—</span></div>
+    <div class="row"><span class="key">远端版本</span><span id="up-remote">—</span></div>
+    <div class="row" style="font-size:10px;color:#888;"><span class="key"></span><span id="up-note" style="word-break:break-all;"></span></div>
+    <button class="secondary" id="up-check" style="margin-top:6px;width:100%" title="经 gh-proxy 从 GitHub Release 检查新版本；发现新版自动下载并覆盖到本地脚本目录，然后自动重载扩展并刷新游戏页（需本地 Python 桥已连接）">检查更新</button>
+  </div>
   <button class="primary" id="open">打开目标网站</button>
   <button class="secondary" id="options">扩展设置</button>
   <script src="chrome-polyfill.js"></script>

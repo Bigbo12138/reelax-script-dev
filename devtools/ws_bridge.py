@@ -699,6 +699,207 @@ def _save_level_history(msg):
         return False
 
 
+# ---------- 扩展自更新（popup「检查更新」触发；CLI 诊断路径 /__self-update） ----------
+# 流程：读本地 manifest 版本 → gh-proxy 代理拉远端 main 分支 manifest 版本 → 有新版则
+# 从 GitHub Release 下载 zip（gh-proxy 前缀代理）→ 剥单层根目录 → 解压到临时目录校验
+# → 仅覆盖（overlay）到扩展目录，绝不删除本地文件；data/凭据等不在发布包内，天然安全。
+SELF_UPDATE_REPO = "Bigbo12138/reelax-script-dev"
+SELF_UPDATE_PROXY = "https://gh-proxy.com/"
+_self_update_lock = threading.Lock()
+_bg_tasks = set()
+
+
+def _spawn_bg(coro):
+    """fire-and-forget 后台任务（自更新耗时分钟级，不能阻塞连接读循环）。"""
+    t = asyncio.create_task(coro)
+    _bg_tasks.add(t)
+    t.add_done_callback(_bg_tasks.discard)
+    return t
+
+
+def _self_update_script_dir(explicit=None):
+    """定位扩展目录：显式指定 > devtools/ 上一级（标准布局）> cwd；以 manifest.json 存在为准。"""
+    import os as _os
+    cands = []
+    if explicit:
+        cands.append(_os.path.abspath(explicit))
+    cands.append(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+    cands.append(_os.path.abspath(_os.getcwd()))
+    for c in cands:
+        if c and _os.path.isfile(_os.path.join(c, "manifest.json")):
+            return _os.path.abspath(c)
+    raise RuntimeError("未找到扩展目录（候选路径均缺 manifest.json）")
+
+
+def _self_update_ver_tuple(v):
+    """'v3.0.0'/'3.0' → (3,0,0)，便于数值比较。"""
+    import re as _re
+    nums = [int(x) for x in _re.findall(r"\d+", str(v or ""))][:3]
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _self_update_http_get(url, timeout=60):
+    import urllib.request as _u
+    req = _u.Request(url, headers={"User-Agent": "reelax-self-update/1.0"})
+    with _u.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _self_update_remote_version():
+    import json as _json
+    url = SELF_UPDATE_PROXY + "https://raw.githubusercontent.com/" + SELF_UPDATE_REPO + "/main/manifest.json"
+    m = _json.loads(_self_update_http_get(url).decode("utf-8"))
+    return str(m.get("version") or "")
+
+
+def _self_update_release_url(ver):
+    return (SELF_UPDATE_PROXY + "https://github.com/" + SELF_UPDATE_REPO
+            + "/releases/download/v" + ver + "/reelax-script-dev-v" + ver + ".zip")
+
+
+_SELF_UPDATE_SKIP_PARTS = {"__pycache__", ".git"}
+
+
+def _self_update_extract_and_apply(zip_path, target_dir):
+    """解压 zip 并覆盖到 target_dir。返回 (written, skipped)，均为相对路径。"""
+    import os as _os
+    import zipfile as _zipfile
+    import tempfile as _tempfile
+    import shutil as _shutil
+    td = _os.path.abspath(target_dir)
+    with _zipfile.ZipFile(zip_path) as z:
+        names = [n for n in z.namelist() if not n.endswith("/")]
+        if not names:
+            raise RuntimeError("zip 内没有文件")
+        # 剥单层根目录：所有条目共享同一顶层目录时剥掉（如 reelax-script-dev-v3.0.0/）
+        tops = set(n.split("/", 1)[0] for n in names)
+        prefix = ""
+        if len(tops) == 1 and "/" in names[0]:
+            prefix = next(iter(tops)) + "/"
+        # 结构校验：剥根后必须含 manifest.json，否则宁可不覆盖
+        stripped = [n[len(prefix):] for n in names if n.startswith(prefix)]
+        if "manifest.json" not in stripped:
+            raise RuntimeError("zip 结构异常：剥根后缺 manifest.json，放弃覆盖")
+        # 收集待写文件（防路径穿越 + 跳过缓存/版本库目录）
+        plan = []
+        for n in names:
+            rel = n[len(prefix):] if prefix and n.startswith(prefix) else n
+            parts = rel.split("/")
+            if not rel or any(p in _SELF_UPDATE_SKIP_PARTS or p in ("..", "") for p in parts):
+                continue
+            dest = _os.path.abspath(_os.path.join(td, *parts))
+            if not dest.startswith(td + _os.sep):
+                continue
+            plan.append((n, dest))
+        if not plan:
+            raise RuntimeError("zip 内没有可应用文件")
+        # 先整体解压到临时目录（解压失败不动目标目录），再逐文件覆盖
+        tmp = _tempfile.mkdtemp(prefix="reelax-update-")
+        try:
+            for entry, _dest in plan:
+                z.extract(entry, tmp)
+            written, skipped = [], []
+            for entry, dest in plan:
+                src = _os.path.join(tmp, entry)
+                if not _os.path.isfile(src):
+                    continue
+                _os.makedirs(_os.path.dirname(dest), exist_ok=True)
+                ok = False
+                last_err = None
+                for _attempt in range(3):  # Windows 下目标文件可能被短暂时占用，重试
+                    try:
+                        _shutil.copy2(src, dest)
+                        ok = True
+                        break
+                    except PermissionError as e:
+                        last_err = e
+                        time.sleep(0.5)
+                rel_out = _os.path.relpath(dest, td)
+                if ok:
+                    written.append(rel_out)
+                else:
+                    skipped.append({"file": rel_out, "error": str(last_err)})
+            return written, skipped
+        finally:
+            _shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_self_update(force=False, target_dir=None):
+    """检查并应用扩展自更新。返回结果 dict（中文字段，供 popup / CLI 直接展示）。"""
+    import json as _json
+    import os as _os
+    import tempfile as _tempfile
+    if not _self_update_lock.acquire(blocking=False):
+        return {"ok": False, "error": "已有更新任务进行中，请稍后再试"}
+    try:
+        td = _self_update_script_dir(target_dir)
+        with open(_os.path.join(td, "manifest.json"), encoding="utf-8") as f:
+            local_ver = str((_json.load(f) or {}).get("version") or "")
+        out = {"ok": True, "targetDir": td, "localVersion": local_ver}
+        try:
+            remote_ver = _self_update_remote_version()
+        except Exception as e:
+            out.update(ok=False, error="拉取远端版本失败: " + str(e))
+            return out
+        out["remoteVersion"] = remote_ver
+        lv, rv = _self_update_ver_tuple(local_ver), _self_update_ver_tuple(remote_ver)
+        if rv <= lv and not force:
+            out["action"] = "up-to-date"
+            out["message"] = "已是最新版本 v" + local_ver
+            return out
+        if rv <= lv:
+            out["force"] = True  # 版本不高于本地但强制执行（重装当前版本）
+        zip_path = _os.path.join(_tempfile.gettempdir(), "reelax-script-dev-v" + remote_ver + ".zip")
+        try:
+            data = _self_update_http_get(_self_update_release_url(remote_ver), timeout=180)
+            if len(data) < 1000:
+                raise RuntimeError("zip 过小(" + str(len(data)) + "B)，疑似下载失败")
+            with open(zip_path, "wb") as f:
+                f.write(data)
+        except Exception as e:
+            out.update(ok=False, error="下载 v" + remote_ver + " 失败: " + str(e),
+                       releaseUrl=_self_update_release_url(remote_ver))
+            return out
+        out["zipBytes"] = len(data)
+        written, skipped = _self_update_extract_and_apply(zip_path, td)
+        out["action"] = "updated"
+        out["writtenCount"] = len(written)
+        out["written"] = written[:40]
+        out["skipped"] = skipped[:10]
+        note = "已更新到 v" + remote_ver + "（覆盖 " + str(len(written)) + " 个文件"
+        if skipped:
+            note += "，跳过 " + str(len(skipped))
+        note += "）"
+        out["message"] = note
+        return out
+    except Exception as e:
+        return {"ok": False, "error": "自更新失败: " + str(e)}
+    finally:
+        _self_update_lock.release()
+
+
+def _spawn_self_update(conn, msg):
+    """扩展推送的自更新任务：后台执行（不阻塞读循环），结果回给发起连接。"""
+    rid = str(msg.get("rid") or "")
+    force = bool(msg.get("force"))
+
+    async def _job():
+        try:
+            res = await asyncio.wait_for(asyncio.to_thread(run_self_update, force, None), timeout=600)
+        except Exception as e:
+            res = {"ok": False, "error": str(e)}
+        res["type"] = "reelax-self-update-result"
+        res["rid"] = rid
+        try:
+            conn.send_text(json.dumps(res, ensure_ascii=False))
+        except Exception:
+            pass
+
+    _spawn_bg(_job())
+
+
 async def _handle_conn(reader, writer):
     conn = WsConn(reader, writer)
     peer = writer.get_extra_info('peername')
@@ -759,7 +960,28 @@ async def _handle_conn(reader, writer):
             if isinstance(msg, dict) and msg.get("type") == "level-history":
                 _save_level_history(msg)
                 continue
+            # 扩展自更新：popup「检查更新」→ bridge.js 推送 → 本地下载解压覆盖 → 回 result
+            if isinstance(msg, dict) and msg.get("type") == "reelax-self-update":
+                _spawn_self_update(conn, msg)
+                continue
             if not isinstance(msg, dict) or msg.get("id") is None:
+                continue
+            if isinstance(msg, dict) and msg.get("path") == "/__self-update":
+                # 控制器诊断虚拟路径：本地执行自更新（不转发扩展）。body: {force?, targetDir?}
+                b = dict(msg.get("body") or {})
+                mid = msg.get("id")
+
+                async def _cli_self_update(b=b, mid=mid):
+                    try:
+                        r = await asyncio.wait_for(asyncio.to_thread(
+                            run_self_update, bool(b.get("force")), b.get("targetDir")), timeout=600)
+                    except Exception as e:
+                        r = {"ok": False, "error": str(e)}
+                    conn.send_text(json.dumps({
+                        "id": mid, "status": 200 if r.get("ok") else 500,
+                        "ok": bool(r.get("ok")), "data": r}, ensure_ascii=False))
+
+                _spawn_bg(_cli_self_update())
                 continue
             if "method" in msg:
                 # 控制器/本进程下发的请求 → 转给扩展（其它连接），等回包后回给发起方
