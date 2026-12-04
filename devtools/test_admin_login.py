@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Test admin login with various credentials."""
 import json, sys, os, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
